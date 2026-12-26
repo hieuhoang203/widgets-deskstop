@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AppWindow,
   FileArchive,
@@ -21,6 +21,10 @@ interface FileIconProps {
 
 export const FileIcon: React.FC<FileIconProps> = ({ item, size = 'md' }) => {
   const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [item.iconDataUrl]);
   const dim = size === 'sm' ? 'h-6 w-6' : size === 'lg' ? 'h-12 w-12' : 'h-11 w-11';
   const iconDim = size === 'sm' ? 'h-3.5 w-3.5' : 'h-6 w-6';
 

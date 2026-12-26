@@ -153,6 +153,10 @@ export interface MusicTrack {
   coverUrl?: string;
   source: string;
   lrc?: string;
+  canPlayPause?: boolean;
+  canNext?: boolean;
+  canPrev?: boolean;
+  canSeek?: boolean;
 }
 
 export interface FileTask {
@@ -238,7 +242,11 @@ export interface ElectronAPI {
   unzipToFolder: (zipPath: string) => Promise<{ ok: boolean; outDir?: string; error?: string }>;
   readPreview: (filePath: string) => Promise<QuickLookData>;
   saveSnapshot: (dataUrl: string) => Promise<{ ok: boolean; path?: string; error?: string }>;
-  fetchLyrics: (title: string, artist: string) => Promise<{ syncedLyrics?: string; plainLyrics?: string } | null>;
+  fetchLyrics: (
+    title: string,
+    artist: string,
+    durationSec?: number
+  ) => Promise<{ syncedLyrics?: string; plainLyrics?: string } | null>;
   notify: (title: string, body: string) => Promise<void>;
   setAutoStart: (enabled: boolean) => Promise<boolean>;
   setSkipLoginDelay: (enabled: boolean) => Promise<boolean>;

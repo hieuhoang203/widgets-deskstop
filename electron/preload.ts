@@ -51,7 +51,8 @@ const api: ElectronAPI = {
   unzipToFolder: (zipPath) => ipcRenderer.invoke('fs:unzipToFolder', zipPath),
   readPreview: (filePath) => ipcRenderer.invoke('fs:readPreview', filePath),
   saveSnapshot: (dataUrl) => ipcRenderer.invoke('livingMusic:saveSnapshot', dataUrl),
-  fetchLyrics: (title, artist) => ipcRenderer.invoke('lyrics:fetch', title, artist),
+  fetchLyrics: (title, artist, durationSec) =>
+    ipcRenderer.invoke('lyrics:fetch', title, artist, durationSec),
   notify: (title, body) => ipcRenderer.invoke('app:notify', title, body),
   setAutoStart: (enabled) => ipcRenderer.invoke('app:setAutoStart', enabled),
   setSkipLoginDelay: (enabled) => ipcRenderer.invoke('app:setSkipLoginDelay', enabled),

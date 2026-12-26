@@ -37,17 +37,34 @@ interface LrcLine {
 
 function parseLrc(raw?: string): LrcLine[] {
   if (!raw) return [];
-  const lines: LrcLine[] = [];
+  const timed: LrcLine[] = [];
+  const plain: LrcLine[] = [];
+  const tagRegex = /\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
+
   for (const row of raw.split(/\r?\n/)) {
-    const m = row.match(/^\[(\d+):(\d+(?:\.\d+)?)\]\s*(.*)$/);
-    if (m) {
-      const timeSec = parseInt(m[1], 10) * 60 + parseFloat(m[2]);
-      if (m[3].trim()) lines.push({ timeSec, text: m[3].trim() });
-    } else if (row.trim()) {
-      lines.push({ timeSec: -1, text: row.trim() });
+    const trimmed = row.trim();
+    if (!trimmed) continue;
+    const matches = Array.from(trimmed.matchAll(tagRegex));
+    if (matches.length > 0) {
+      const text = trimmed.replace(tagRegex, '').trim();
+      if (!text) continue;
+      for (const m of matches) {
+        const min = parseInt(m[1], 10);
+        const sec = parseInt(m[2], 10);
+        const fracRaw = m[3] || '0';
+        const frac = parseInt(fracRaw, 10) / Math.pow(10, fracRaw.length);
+        timed.push({ timeSec: min * 60 + sec + frac, text });
+      }
+    } else if (!/^\[[a-z]{2,}:.*\]$/i.test(trimmed)) {
+      plain.push({ timeSec: -1, text: trimmed });
     }
   }
-  return lines;
+
+  if (timed.length > 0) {
+    timed.sort((a, b) => a.timeSec - b.timeSec);
+    return timed;
+  }
+  return plain;
 }
 
 const GARGANTUA_PRESETS: Array<[number, number]> = [
@@ -84,6 +101,47 @@ export const LivingMusicOverlay: React.FC<LivingMusicOverlayProps> = ({
   const [camOffset, setCamOffset] = useState<[number, number]>([0, 0]);
   const [plainScroll, setPlainScroll] = useState(0);
 
+  // Smooth 100ms real-time playback clock (drift-free: avoids backwards snapping between SMTC polls)
+  const [livePosSec, setLivePosSec] = useState(track.positionSec);
+  const syncAnchorRef = useRef({
+    trackId: track.id,
+    isPlaying: track.isPlaying,
+    pos: track.positionSec,
+    atMs: Date.now(),
+  });
+
+  useEffect(() => {
+    const nowMs = Date.now();
+    const prev = syncAnchorRef.current;
+    const currentEstimated = prev.isPlaying
+      ? prev.pos + (nowMs - prev.atMs) / 1000
+      : prev.pos;
+    const trackChanged = prev.trackId !== track.id;
+    const playStateChanged = prev.isPlaying !== track.isPlaying;
+    const driftSec = Math.abs(track.positionSec - currentEstimated);
+
+    // Only re-anchor when track/play-state changed OR real drift/seek (> 0.9s) occurred
+    if (trackChanged || playStateChanged || !track.isPlaying || driftSec > 0.9) {
+      syncAnchorRef.current = {
+        trackId: track.id,
+        isPlaying: track.isPlaying,
+        pos: track.positionSec,
+        atMs: nowMs,
+      };
+      setLivePosSec(track.positionSec);
+    }
+  }, [track.positionSec, track.id, track.isPlaying]);
+
+  useEffect(() => {
+    if (!open || !track.isPlaying) return;
+    const id = setInterval(() => {
+      const elapsed = (Date.now() - syncAnchorRef.current.atMs) / 1000;
+      const next = syncAnchorRef.current.pos + elapsed;
+      setLivePosSec(track.durationSec > 0 ? Math.min(track.durationSec, next) : next);
+    }, 100);
+    return () => clearInterval(id);
+  }, [open, track.isPlaying, track.durationSec]);
+
   // Reset file lyrics when track changes
   useEffect(() => {
     setCustomLrc(null);
@@ -99,11 +157,11 @@ export const LivingMusicOverlay: React.FC<LivingMusicOverlayProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [track.id]);
 
-  // Fetch online lyrics via LRCLIB when enabled and track has no local lrc
+  // Fetch online synced lyrics (LRCLIB + NetEase with exact duration matching) when enabled and track has no local lrc
   useEffect(() => {
     if (!open || !config.showLyrics || !onlineLyrics || customLrc || track.lrc) return;
     let cancelled = false;
-    api.fetchLyrics(track.title, track.artist).then((res) => {
+    api.fetchLyrics(track.title, track.artist, track.durationSec).then((res) => {
       if (!cancelled && res) {
         setCustomLrc(res.syncedLyrics || res.plainLyrics || null);
       }
@@ -111,7 +169,7 @@ export const LivingMusicOverlay: React.FC<LivingMusicOverlayProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, config.showLyrics, onlineLyrics, customLrc, track.title, track.artist, track.lrc, api]);
+  }, [open, config.showLyrics, onlineLyrics, customLrc, track.title, track.artist, track.durationSec, track.lrc, api]);
 
   // Slideshow timer (T key: 30s, 60s, 180s, off)
   useEffect(() => {
@@ -396,16 +454,46 @@ export const LivingMusicOverlay: React.FC<LivingMusicOverlayProps> = ({
 
   const lrcLines = useMemo(() => parseLrc(customLrc ?? track.lrc), [customLrc, track.lrc]);
   const hasTimestamps = lrcLines.some((l) => l.timeSec >= 0);
-  const currentTime = track.positionSec + config.lyricsOffsetMs / 1000;
+  const currentTime = livePosSec + config.lyricsOffsetMs / 1000;
+
+  // Precompute weighted timeline checkpoints for plainLyrics (no LRC timestamps) so lyrics still scroll smoothly in real time
+  const plainCheckpoints = useMemo(() => {
+    if (hasTimestamps || lrcLines.length === 0) return [];
+    const weights = lrcLines.map((l) => Math.max(8, l.text.length));
+    const total = weights.reduce((a, b) => a + b, 0);
+    const out: number[] = [];
+    let acc = 0;
+    for (const w of weights) {
+      out.push(acc / total);
+      acc += w;
+    }
+    return out;
+  }, [hasTimestamps, lrcLines]);
 
   const activeLineIdx = useMemo(() => {
-    if (!hasTimestamps) return plainScroll;
-    let idx = 0;
-    for (let i = 0; i < lrcLines.length; i++) {
-      if (lrcLines[i].timeSec <= currentTime) idx = i;
+    if (lrcLines.length === 0) return 0;
+    if (hasTimestamps) {
+      let idx = 0;
+      for (let i = 0; i < lrcLines.length; i++) {
+        if (lrcLines[i].timeSec <= currentTime) idx = i;
+        else break;
+      }
+      return idx;
     }
-    return idx;
-  }, [hasTimestamps, lrcLines, currentTime, plainScroll]);
+    // Plain lyrics without timestamps: auto-pace proportionally across the song's active vocal window (5% -> 95%)
+    if (track.durationSec > 0 && plainCheckpoints.length > 0) {
+      const introSec = Math.min(12, track.durationSec * 0.05);
+      const activeSpan = Math.max(1, track.durationSec - introSec - Math.min(10, track.durationSec * 0.05));
+      const ratio = Math.max(0, Math.min(0.9999, (currentTime - introSec) / activeSpan));
+      let idx = 0;
+      for (let i = 0; i < plainCheckpoints.length; i++) {
+        if (plainCheckpoints[i] <= ratio) idx = i;
+        else break;
+      }
+      return Math.max(0, Math.min(lrcLines.length - 1, idx + plainScroll));
+    }
+    return Math.max(0, Math.min(lrcLines.length - 1, plainScroll));
+  }, [hasTimestamps, lrcLines, currentTime, plainScroll, track.durationSec, plainCheckpoints]);
 
   if (!open) return null;
 
@@ -467,15 +555,29 @@ export const LivingMusicOverlay: React.FC<LivingMusicOverlayProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-3">
               <div
-                className="flex h-12 w-12 items-center justify-center rounded-2xl shadow-lg"
+                className="flex h-12 w-12 items-center justify-center overflow-hidden rounded-2xl shadow-lg"
                 style={{ background: track.coverGradient }}
               >
-                <Music2 className="h-6 w-6 text-white" />
+                {track.coverUrl ? (
+                  <img
+                    src={track.coverUrl}
+                    alt={track.title}
+                    draggable={false}
+                    className="h-full w-full object-cover"
+                  />
+                ) : (
+                  <Music2 className="h-6 w-6 text-white" />
+                )}
               </div>
               <div>
                 <div className="text-[15px] font-bold">{track.title}</div>
                 <div className="text-[12px] text-white/70">
                   {track.artist} · Cảnh {activeScene.id}: {activeScene.name}
+                  {lrcLines.length > 0 && (
+                    <span className="ml-2 rounded bg-white/12 px-1.5 py-0.5 text-[10px]">
+                      {hasTimestamps ? 'LRC đồng bộ' : 'Lời tự chạy theo tiến độ'}
+                    </span>
+                  )}
                 </div>
               </div>
             </div>

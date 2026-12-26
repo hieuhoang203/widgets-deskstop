@@ -9,7 +9,61 @@
     "build:electron": "esbuild electron/main.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/main.cjs && esbuild electron/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/preload.cjs && node -e \"const fs=require('fs');['win-bridge.ps1','app-icon.png','app-icon.ico'].forEach(f=>fs.copyFileSync('electron/'+f,'dist-electron/'+f))\"",
     "build": "vite build && npm run build:electron",
     "start": "npm run build && node scripts/run-electron.cjs .",
+    "dist": "npm run build && electron-builder --win nsis",
     "typecheck": "tsc --noEmit"
+  },
+  "build": {
+    "appId": "com.glasswidgets.aura",
+    "productName": "GlassWidgets Aura",
+    "copyright": "Copyright © 2026 GlassWidgets Aura",
+    "electronDist": "node_modules/electron/dist",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/main.cjs",
+      "dist-electron/preload.cjs"
+    ],
+    "extraResources": [
+      {
+        "from": "electron/win-bridge.ps1",
+        "to": "win-bridge.ps1"
+      },
+      {
+        "from": "electron/app-icon.png",
+        "to": "app-icon.png"
+      },
+      {
+        "from": "electron/app-icon.ico",
+        "to": "app-icon.ico"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "electron/app-icon.ico",
+      "artifactName": "GlassWidgets-Aura-Setup-${version}.exe"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "GlassWidgets Aura",
+      "installerIcon": "electron/app-icon.ico",
+      "uninstallerIcon": "electron/app-icon.ico",
+      "installerHeaderIcon": "electron/app-icon.ico",
+      "runAfterFinish": true,
+      "deleteAppDataOnUninstall": false
+    }
   },
   "dependencies": {
     "lucide-react": "^0.469.0",
@@ -24,6 +78,7 @@
     "@vitejs/plugin-react": "^4.3.4",
     "concurrently": "^9.1.2",
     "electron": "^34.2.0",
+    "electron-builder": "^26.18.0",
     "esbuild": "^0.25.0",
     "tailwindcss": "^4.0.9",
     "typescript": "^5.7.3",

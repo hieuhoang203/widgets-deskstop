@@ -75,94 +75,9 @@ export const GlassPanel: React.FC<GlassPanelProps> = ({
 
   const startDrag = (e: React.MouseEvent<HTMLDivElement>) => {
     onFocus?.();
-    if ((locked && !editMode) || e.button !== 0) return;
-    const target = e.target as HTMLElement;
-    if (
-      !editMode &&
-      target.closest('button, input, textarea, select, a, [data-no-drag="true"]')
-    ) {
-      return;
-    }
-    if (target.closest('[data-resize-handle="true"]') || target.closest('[data-edit-btn="true"]')) {
-      return;
-    }
-
-    const rect = panelRef.current?.getBoundingClientRect();
-    if (!rect) return;
-
-    e.preventDefault();
-    setDragging(true);
-    const startMouseX = e.clientX;
-    const startMouseY = e.clientY;
-    const startX = rect.left;
-    const startY = rect.top;
-    const myW = rect.width;
-    const myH = rect.height;
-
-    const handleMove = (ev: MouseEvent) => {
-      let nextX = Math.max(8, Math.min(window.innerWidth - myW - 8, startX + (ev.clientX - startMouseX)));
-      let nextY = Math.max(8, Math.min(window.innerHeight - myH - 8, startY + (ev.clientY - startMouseY)));
-
-      const guides: SnapGuide[] = [];
-
-      // 1. Snap to screen center X / Y
-      const screenCenterX = window.innerWidth / 2;
-      const screenCenterY = window.innerHeight / 2;
-      if (Math.abs(nextX + myW / 2 - screenCenterX) < SNAP_THRESHOLD + 4) {
-        nextX = screenCenterX - myW / 2;
-        guides.push({ orientation: 'v', pos: screenCenterX, label: 'Giữa ngang' });
-      }
-      if (Math.abs(nextY + myH / 2 - screenCenterY) < SNAP_THRESHOLD) {
-        nextY = screenCenterY - myH / 2;
-        guides.push({ orientation: 'h', pos: screenCenterY, label: 'Giữa dọc' });
-      }
-
-      // 2. Snap to edges of other widgets
-      for (const other of otherRects) {
-        if (other.id === id) continue;
-        // Left-to-left or Right-to-right
-        if (Math.abs(nextX - other.x) < SNAP_THRESHOLD) {
-          nextX = other.x;
-          guides.push({ orientation: 'v', pos: other.x });
-        } else if (Math.abs(nextX + myW - (other.x + other.width)) < SNAP_THRESHOLD) {
-          nextX = other.x + other.width - myW;
-          guides.push({ orientation: 'v', pos: other.x + other.width });
-        }
-        // Top-to-top or Bottom-to-bottom
-        if (Math.abs(nextY - other.y) < SNAP_THRESHOLD) {
-          nextY = other.y;
-          guides.push({ orientation: 'h', pos: other.y });
-        } else if (Math.abs(nextY + myH - (other.y + other.height)) < SNAP_THRESHOLD) {
-          nextY = other.y + other.height - myH;
-          guides.push({ orientation: 'h', pos: other.y + other.height });
-        }
-      }
-
-      // 3. Optional 16px grid snap when no strong guide matched
-      if (snapToGrid && editMode && guides.length === 0) {
-        nextX = Math.round(nextX / GRID_SIZE) * GRID_SIZE;
-        nextY = Math.round(nextY / GRID_SIZE) * GRID_SIZE;
-      }
-
-      onGuidesChange?.(guides);
-      onMove({
-        ...position,
-        x: Math.round(nextX),
-        y: Math.round(nextY),
-        width,
-        height,
-      });
-    };
-
-    const handleUp = () => {
-      setDragging(false);
-      onGuidesChange?.([]);
-      window.removeEventListener('mousemove', handleMove);
-      window.removeEventListener('mouseup', handleUp);
-    };
-
-    window.addEventListener('mousemove', handleMove);
-    window.addEventListener('mouseup', handleUp);
+    void e;
+    // Widgets are permanently fixed on screen — dragging is disabled.
+    return;
   };
 
   const startResize = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -222,16 +137,12 @@ export const GlassPanel: React.FC<GlassPanelProps> = ({
         transform: `scale(${effectiveScale})`,
         transformOrigin: 'top left',
       }}
-      className={`liquid-glass fixed rounded-[26px] ${
+      className={`liquid-glass fixed rounded-[26px] cursor-default ${
         editMode
-          ? 'cursor-move ring-2 ring-dashed ring-emerald-300/80'
-          : dragging
-          ? 'cursor-grabbing ring-1 ring-white/40'
+          ? 'ring-2 ring-dashed ring-emerald-300/80'
           : hovered
           ? 'border-white/40'
-          : locked
-          ? 'cursor-default'
-          : 'cursor-grab'
+          : ''
       } ${className}`}
     >
 

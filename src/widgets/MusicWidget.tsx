@@ -12,6 +12,17 @@ interface MusicWidgetProps {
   onOpenLivingMusic: () => void;
 }
 
+function formatTimeSec(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+  }
+  return `${m}:${String(rem).padStart(2, '0')}`;
+}
+
 export const MusicWidget: React.FC<MusicWidgetProps> = ({
   track,
   ecoMode,
@@ -25,8 +36,11 @@ export const MusicWidget: React.FC<MusicWidgetProps> = ({
   const [draggingSeek, setDraggingSeek] = useState(false);
 
   const hasMedia = track.hasMedia !== false;
-  const canSeek = hasMedia && track.durationSec > 0;
-  const pct = canSeek ? Math.min(100, (track.positionSec / track.durationSec) * 100) : 0;
+  const canSeek = hasMedia && track.durationSec > 0 && track.canSeek !== false;
+  const canPrev = hasMedia && track.canPrev !== false;
+  const canNext = hasMedia && track.canNext !== false;
+  const canPlayPause = hasMedia && track.canPlayPause !== false;
+  const pct = hasMedia && track.durationSec > 0 ? Math.min(100, (track.positionSec / track.durationSec) * 100) : 0;
 
   const seekFromClientX = (clientX: number) => {
     const rect = barRef.current?.getBoundingClientRect();
@@ -78,14 +92,14 @@ export const MusicWidget: React.FC<MusicWidgetProps> = ({
         {/* Square Rounded Album Art */}
         <div
           className="relative z-10 flex h-[96px] w-[96px] items-center justify-center overflow-hidden rounded-2xl shadow-lg ring-1 ring-white/20"
-          style={{ background: track.coverGradient }}
+          style={{ background: track.coverUrl ? '#181926' : track.coverGradient }}
         >
           {track.coverUrl ? (
             <img
               src={track.coverUrl}
               alt={track.title}
               draggable={false}
-              className="h-full w-full object-cover"
+              className="h-full w-full object-cover object-center"
             />
           ) : (
             <Music2 className="h-9 w-9 text-white/90" />
@@ -94,14 +108,27 @@ export const MusicWidget: React.FC<MusicWidgetProps> = ({
       </div>
 
       {/* Track Info + Progress + Centered Peach Play Button */}
-      <div className="flex min-w-0 flex-1 flex-col justify-between gap-2">
+      <div className="flex min-w-0 flex-1 flex-col justify-between gap-1.5">
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0">
-            <div className="truncate text-[15px] font-bold leading-snug text-white">
+            <div
+              title={hasMedia ? track.title : undefined}
+              className="truncate text-[14.5px] font-bold leading-snug text-white"
+            >
               {hasMedia ? track.title : 'Chưa có nhạc'}
             </div>
-            <div className="truncate text-[12px] text-white/65">
-              {hasMedia ? track.artist : 'Mở Spotify, YouTube...'}
+            <div
+              title={hasMedia ? `${track.artist}${track.source && track.source !== track.artist ? ` · ${track.source}` : ''}` : undefined}
+              className="flex items-center gap-1.5 truncate text-[12px] text-white/65"
+            >
+              <span className="truncate">
+                {hasMedia ? track.artist : 'Mở Spotify, YouTube...'}
+              </span>
+              {hasMedia && track.source && track.source !== track.artist && (
+                <span className="shrink-0 rounded bg-white/10 px-1.5 py-0.2 text-[10px] font-medium text-white/60">
+                  {track.source}
+                </span>
+              )}
             </div>
           </div>
 
@@ -117,28 +144,36 @@ export const MusicWidget: React.FC<MusicWidgetProps> = ({
           </button>
         </div>
 
-        {/* Progress Bar */}
-        <div
-          ref={barRef}
-          data-no-drag="true"
-          onMouseDown={handleBarMouseDown}
-          className={`group relative flex h-3 items-center ${
-            canSeek ? 'cursor-pointer' : 'cursor-default opacity-45'
-          }`}
-        >
-          <div className="h-[3.5px] w-full overflow-hidden rounded-full bg-white/18">
-            <div
-              className="h-full rounded-full transition-[width] duration-150"
-              style={{ width: `${pct}%`, background: 'var(--glass-accent)' }}
-            />
+        {/* Progress Bar + Time */}
+        <div className="flex flex-col gap-0.5">
+          <div
+            ref={barRef}
+            data-no-drag="true"
+            onMouseDown={handleBarMouseDown}
+            className={`group relative flex h-2.5 items-center ${
+              canSeek ? 'cursor-pointer' : 'cursor-default opacity-45'
+            }`}
+          >
+            <div className="h-[3.5px] w-full overflow-hidden rounded-full bg-white/18">
+              <div
+                className="h-full rounded-full transition-[width] duration-150"
+                style={{ width: `${pct}%`, background: 'var(--glass-accent)' }}
+              />
+            </div>
+            {canSeek && (
+              <div
+                className={`absolute h-2.5 w-2.5 -translate-x-1/2 rounded-full transition-transform ${
+                  draggingSeek ? 'scale-125' : 'scale-100 group-hover:scale-125'
+                }`}
+                style={{ left: `${pct}%`, background: 'var(--glass-accent)' }}
+              />
+            )}
           </div>
           {canSeek && (
-            <div
-              className={`absolute h-2.5 w-2.5 -translate-x-1/2 rounded-full transition-transform ${
-                draggingSeek ? 'scale-125' : 'scale-100 group-hover:scale-125'
-              }`}
-              style={{ left: `${pct}%`, background: 'var(--glass-accent)' }}
-            />
+            <div className="flex justify-between font-mono text-[10px] tabular-nums text-white/45">
+              <span>{formatTimeSec(track.positionSec)}</span>
+              <span>{formatTimeSec(track.durationSec)}</span>
+            </div>
           )}
         </div>
 
@@ -148,14 +183,18 @@ export const MusicWidget: React.FC<MusicWidgetProps> = ({
             type="button"
             disabled={!hasMedia}
             onClick={onPrev}
-            className="text-white/85 transition-transform duration-150 hover:scale-115 hover:text-white disabled:opacity-35"
-            title="Bài trước"
+            className={`transition-transform duration-150 disabled:opacity-35 ${
+              canPrev
+                ? 'text-white/85 hover:scale-115 hover:text-white'
+                : 'cursor-not-allowed text-white/30'
+            }`}
+            title={canPrev ? 'Bài trước' : 'Nguồn phát hiện tại chưa hỗ trợ nút Bài trước qua Windows Media'}
           >
             <SkipBack className="h-4 w-4 fill-current" />
           </button>
           <button
             type="button"
-            disabled={!hasMedia}
+            disabled={!canPlayPause}
             onClick={onTogglePlay}
             style={{ background: 'var(--glass-accent)' }}
             className="flex h-9 w-9 items-center justify-center rounded-full text-slate-900 shadow-md transition-transform duration-150 hover:scale-110 active:scale-95 disabled:opacity-40"
@@ -171,8 +210,12 @@ export const MusicWidget: React.FC<MusicWidgetProps> = ({
             type="button"
             disabled={!hasMedia}
             onClick={onNext}
-            className="text-white/85 transition-transform duration-150 hover:scale-115 hover:text-white disabled:opacity-35"
-            title="Bài tiếp theo"
+            className={`transition-transform duration-150 disabled:opacity-35 ${
+              canNext
+                ? 'text-white/85 hover:scale-115 hover:text-white'
+                : 'cursor-not-allowed text-white/30'
+            }`}
+            title={canNext ? 'Bài tiếp theo' : 'Nguồn phát hiện tại chưa hỗ trợ nút Bài tiếp theo qua Windows Media'}
           >
             <SkipForward className="h-4 w-4 fill-current" />
           </button>

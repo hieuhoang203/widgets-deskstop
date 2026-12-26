@@ -67,7 +67,7 @@ export function createDefaultConfig(): AppConfig {
       system: { x: -2, y: 28, width: 306 },
       desktop: { x: -5, y: -3, width: -1, height: 152 },
     },
-    locked: false,
+    locked: true,
     snapToGrid: true,
     activePresetId: 'balanced',
     presets: BUILTIN_PRESETS,

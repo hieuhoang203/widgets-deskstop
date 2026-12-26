@@ -226,6 +226,7 @@ export const App: React.FC = () => {
         }
         api.saveConfig(loaded);
       }
+      loaded.locked = true;
       if (loaded.focus.running) {
         const elapsed = Math.floor((Date.now() - loaded.focus.lastUpdatedAt) / 1000);
         const rem = Math.max(0, loaded.focus.remainingSec - elapsed);
@@ -317,6 +318,12 @@ export const App: React.FC = () => {
         })
       );
 
+      setRealMedia((prev) => {
+        if (!prev || !prev.isPlaying || prev.durationSec <= 0) return prev;
+        const nextPos = Math.min(prev.durationSec, prev.positionSec + 1);
+        return { ...prev, positionSec: nextPos };
+      });
+
       setConfig((prev) => {
         if (!prev.focus.running) return prev;
         const nextRem = prev.focus.remainingSec - 1;
@@ -344,22 +351,25 @@ export const App: React.FC = () => {
     return () => clearInterval(id);
   }, [trackIdx, api, showToast]);
 
-  // System telemetry + real Windows SMTC media poller
+  // System telemetry + real Windows SMTC media poller (chained so media:state always reads fresh bridge poll data!)
   useEffect(() => {
-    const poll = () => {
-      api.getSystemMetrics().then((m) => {
-        setMetrics(m);
-        setNetHistory((prev) => [...prev.slice(-27), { down: m.netDownKbps, up: m.netUpKbps }]);
-      });
+    let active = true;
+    const poll = async () => {
+      const m = await api.getSystemMetrics();
+      if (!active) return;
+      setMetrics(m);
+      setNetHistory((prev) => [...prev.slice(-27), { down: m.netDownKbps, up: m.netUpKbps }]);
       if (api.isElectron) {
-        api.getMediaState().then((media) => {
-          setRealMedia(media);
-        });
+        const media = await api.getMediaState();
+        if (active) setRealMedia(media);
       }
     };
     poll();
     const id = setInterval(poll, config.general.ecoMode ? 2200 : 1000);
-    return () => clearInterval(id);
+    return () => {
+      active = false;
+      clearInterval(id);
+    };
   }, [api, config.general.ecoMode]);
 
   const centerWidget = useCallback(
@@ -409,7 +419,7 @@ export const App: React.FC = () => {
       else if (type === 'toggle-layout-edit') setEditMode((v) => !v);
       else if (type === 'toggle-hide-icons') toggleHideIcons();
       else if (type === 'toggle-lock') {
-        updateConfig((p) => ({ ...p, locked: !p.locked }));
+        showToast('Vị trí widget luôn được cố định trên màn hình chính');
       } else if (type === 'center-horizontal' && payload) {
         centerWidget(payload as WidgetKey);
       } else if (type === 'toggle-autostart') {
@@ -551,11 +561,24 @@ export const App: React.FC = () => {
     showToast('Đã xóa bố cục');
   };
 
+  const syncMediaAfterControl = useCallback(
+    (followUpMs?: number) => {
+      api.getMediaState().then(setRealMedia);
+      if (followUpMs) {
+        setTimeout(() => {
+          api.getSystemMetrics().then(() => {
+            api.getMediaState().then(setRealMedia);
+          });
+        }, followUpMs);
+      }
+    },
+    [api]
+  );
+
   const togglePlay = () => {
     if (api.isElectron) {
-      // Optimistic icon toggle then sync with Windows SMTC
       setRealMedia((prev) => (prev ? { ...prev, isPlaying: !prev.isPlaying } : prev));
-      api.controlMedia('toggle');
+      api.controlMedia('toggle').then(() => syncMediaAfterControl(300));
       return;
     }
     setTracks((prev) =>
@@ -564,14 +587,24 @@ export const App: React.FC = () => {
   };
   const prevTrack = () => {
     if (api.isElectron) {
-      api.controlMedia('prev');
+      api.controlMedia('prev').then((ok) => {
+        if (!ok) {
+          showToast('Trang web/ứng dụng này chưa hỗ trợ chuyển bài trước qua Windows Media');
+        }
+        syncMediaAfterControl(400);
+      });
       return;
     }
     setTrackIdx((i) => (i - 1 + tracks.length) % tracks.length);
   };
   const nextTrack = () => {
     if (api.isElectron) {
-      api.controlMedia('next');
+      api.controlMedia('next').then((ok) => {
+        if (!ok) {
+          showToast('Trang web/ứng dụng này chưa hỗ trợ chuyển bài tiếp qua Windows Media');
+        }
+        syncMediaAfterControl(400);
+      });
       return;
     }
     setTrackIdx((i) => (i + 1) % tracks.length);
@@ -579,7 +612,7 @@ export const App: React.FC = () => {
   const seekTrack = (sec: number) => {
     if (api.isElectron) {
       setRealMedia((prev) => (prev ? { ...prev, positionSec: sec } : prev));
-      api.controlMedia('seek', sec);
+      api.controlMedia('seek', sec).then(() => syncMediaAfterControl(250));
       return;
     }
     setTracks((prev) => prev.map((t, i) => (i === trackIdx ? { ...t, positionSec: sec } : t)));
@@ -852,15 +885,6 @@ export const App: React.FC = () => {
             </button>
             <button
               onClick={() => {
-                updateConfig((p) => ({ ...p, locked: !p.locked }));
-                setWidgetMenu(null);
-              }}
-              className="flex w-full rounded-xl px-3 py-1.5 text-left hover:bg-white/18"
-            >
-              {config.locked ? 'Mở khóa kéo widget' : 'Khóa vị trí widget'}
-            </button>
-            <button
-              onClick={() => {
                 setSettingsOpen(true);
                 setWidgetMenu(null);
               }}
@@ -916,6 +940,7 @@ export const App: React.FC = () => {
         onSave={(next, centeredKeys) => {
           const updated: AppConfig = {
             ...next,
+            locked: true,
             positions: { ...next.positions },
           };
 

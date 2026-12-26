@@ -353,7 +353,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                     scale={draft.appearance.widgetScale}
                   />
                   <p className="sys-muted text-[12px]">
-                    Bạn có thể kéo từng widget sau khi hoàn tất.
+                    Các widget được cố định gọn gàng trên màn hình chính.
                   </p>
                 </div>
 

@@ -843,8 +843,57 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = ({
     visibleItems,
   ]);
 
+  const removeItemFromWidget = useCallback(
+    (item: DesktopItem) => {
+      const lower = item.path.toLowerCase();
+      onUpdateConfig((p) => {
+        const curExtra = p.general.extraAppPaths || [];
+        const isExtra = curExtra.some((x) => x.toLowerCase() === lower);
+        if (isExtra) {
+          return {
+            ...p,
+            general: {
+              ...p.general,
+              extraAppPaths: curExtra.filter((x) => x.toLowerCase() !== lower),
+            },
+          };
+        }
+        const curHidden = p.general.hiddenItemPaths || [];
+        if (curHidden.some((x) => x.toLowerCase() === lower)) return p;
+        return {
+          ...p,
+          general: {
+            ...p.general,
+            hiddenItemPaths: [...curHidden, item.path],
+          },
+        };
+      });
+      setSelectedIds((prev) => {
+        if (!prev.has(item.id)) return prev;
+        const next = new Set(prev);
+        next.delete(item.id);
+        return next;
+      });
+      onToast(`Đã gỡ "${item.displayName}" khỏi widget`);
+    },
+    [onUpdateConfig, onToast]
+  );
+
+  // Clear selection automatically when switching to compact dock mode
+  useEffect(() => {
+    if (compactDock && selectedIds.size > 0) {
+      setSelectedIds(new Set());
+    }
+  }, [compactDock, selectedIds.size]);
+
   const handleItemClick = (item: DesktopItem, idx: number, e: React.MouseEvent) => {
     e.stopPropagation();
+    // In compact dock mode, single-click does nothing (no bottom action bar / sticky selection)
+    if (compactDock) {
+      setItemMenu(null);
+      setMoreMenuOpen(false);
+      return;
+    }
     if (e.ctrlKey || e.metaKey) {
       setSelectedIds((prev) => {
         const next = new Set(prev);
@@ -863,8 +912,9 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = ({
     }
   };
 
-  // Rubber-band marquee on empty space
+  // Rubber-band marquee on empty space (expanded Explorer mode only)
   const handleGridMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (compactDock) return;
     if (e.button !== 0 || (e.target as HTMLElement).closest('[data-item-card="true"]')) return;
     const rect = gridAreaRef.current?.getBoundingClientRect();
     if (!rect) return;
@@ -1103,16 +1153,6 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = ({
                     <Settings className="h-3.5 w-3.5 text-white/75" /> Cài đặt
                   </span>
                   <span className="text-[10px] text-white/45">Ctrl+,</span>
-                </button>
-                <button
-                  onClick={() => {
-                    onUpdateConfig((p) => ({ ...p, locked: !p.locked }));
-                    setMoreMenuOpen(false);
-                  }}
-                  className="flex w-full items-center gap-2 rounded-xl px-3 py-1.5 text-left hover:bg-white/15"
-                >
-                  <Lock className="h-3.5 w-3.5 text-amber-300" />
-                  {config.locked ? 'Mở khóa kéo widget' : 'Khóa vị trí widget'}
                 </button>
                 <div className="my-1 h-px bg-white/10" />
                 <button
@@ -1539,11 +1579,28 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = ({
                     className={`group relative flex cursor-pointer flex-col items-center gap-1.5 rounded-2xl px-2 py-2 text-center transition-all duration-200 ease-out hover:z-10 hover:scale-[1.07] ${
                       compactDock ? 'w-[78px] shrink-0' : ''
                     } ${
-                      selected
+                      !compactDock && selected
                         ? 'bg-white/20 ring-1 ring-white/45'
                         : 'hover:bg-white/10'
                     }`}
                   >
+                    {/* Hover top-right X button to quickly remove/hide item from widget */}
+                    {renamingId !== item.id && (
+                      <button
+                        type="button"
+                        data-no-drag="true"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          removeItemFromWidget(item);
+                        }}
+                        onDoubleClick={(e) => e.stopPropagation()}
+                        title={`Gỡ "${item.displayName}" khỏi widget`}
+                        className="absolute top-0.5 right-0.5 z-20 flex h-4 w-4 items-center justify-center rounded-full bg-slate-900/85 text-white/80 opacity-0 ring-1 ring-white/20 transition-all duration-150 group-hover:opacity-100 hover:scale-110 hover:bg-rose-500 hover:text-white"
+                      >
+                        <X className="h-2.5 w-2.5 stroke-[2.75]" />
+                      </button>
+                    )}
+
                     <div className="transition-transform duration-200">
                       <FileIcon item={item} size="md" />
                     </div>
@@ -1611,8 +1668,8 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = ({
         </div>
       </div>
 
-      {/* Bottom Selection Action Bar (appears gracefully when items selected) */}
-      {selectedItems.length > 0 && (
+      {/* Bottom Selection Action Bar (only in expanded Explorer mode, with explicit X close button) */}
+      {!compactDock && selectedItems.length > 0 && (
         <div
           data-no-drag="true"
           className="flex items-center justify-between border-t border-white/12 bg-black/22 px-4 py-1.5 text-[11.5px]"
@@ -1650,6 +1707,13 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = ({
               className="flex items-center gap-1 rounded-lg bg-rose-500/30 px-2 py-1 text-rose-100 hover:bg-rose-500/50"
             >
               <Trash2 className="h-3 w-3" /> Xóa
+            </button>
+            <button
+              onClick={() => setSelectedIds(new Set())}
+              title="Bỏ chọn (Esc)"
+              className="flex h-6 w-6 items-center justify-center rounded-lg bg-white/10 text-white/75 hover:bg-white/25 hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" />
             </button>
           </div>
         </div>

@@ -197,6 +197,8 @@ if ($sv -ne [IntPtr]::Zero) { [DesktopIcons]::ShowWindow($sv, ${showCmd}) | Out-
 let prevCpuInfo = os.cpus();
 
 interface WinBridgePollResult {
+  cpuPercent?: number | null;
+  cpuSpeedGhz?: number | null;
   volume: number;
   muted: boolean;
   audioDevice: string;
@@ -213,15 +215,45 @@ interface WinBridgePollResult {
     isPlaying?: boolean;
     durationSec?: number;
     positionSec?: number;
+    sampledAtMs?: number;
     coverUrl?: string;
+    canPlayPause?: boolean;
+    canNext?: boolean;
+    canPrev?: boolean;
+    canSeek?: boolean;
   };
 }
 
 let bridgeProc: ChildProcessWithoutNullStreams | null = null;
 let bridgeReady = false;
+let bridgeReadyWaiters: Array<(ok: boolean) => void> = [];
 let bridgeReqId = 1;
 let bridgeStdoutBuf = '';
 const bridgePending = new Map<number, { resolve: (v: unknown) => void; timer: NodeJS.Timeout }>();
+
+function resolveBridgeWaiters(ok: boolean) {
+  const waiters = bridgeReadyWaiters;
+  bridgeReadyWaiters = [];
+  for (const w of waiters) w(ok);
+}
+
+function waitForWinBridge(timeoutMs = 6000): Promise<boolean> {
+  if (process.platform !== 'win32') return Promise.resolve(false);
+  if (bridgeReady && bridgeProc) return Promise.resolve(true);
+  if (!bridgeProc) startWinBridge();
+  if (!bridgeProc) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    const timer = setTimeout(() => done(bridgeReady && Boolean(bridgeProc)), timeoutMs);
+    bridgeReadyWaiters.push(done);
+  });
+}
 let lastBridgeData: WinBridgePollResult = {
   volume: 50,
   muted: false,
@@ -235,10 +267,14 @@ let lastBridgeData: WinBridgePollResult = {
 
 function startWinBridge() {
   if (process.platform !== 'win32' || bridgeProc) return;
-  const scriptPath = fs.existsSync(path.join(__dirname, 'win-bridge.ps1'))
-    ? path.join(__dirname, 'win-bridge.ps1')
-    : path.join(process.cwd(), 'electron', 'win-bridge.ps1');
-  if (!fs.existsSync(scriptPath)) return;
+  const candidates = [
+    path.join(process.resourcesPath || '', 'win-bridge.ps1'),
+    path.join(__dirname.replace(/app\.asar([\\/])/, 'app.asar.unpacked$1'), 'win-bridge.ps1'),
+    path.join(__dirname, 'win-bridge.ps1'),
+    path.join(process.cwd(), 'electron', 'win-bridge.ps1'),
+  ];
+  const scriptPath = candidates.find((p) => p && fs.existsSync(p));
+  if (!scriptPath) return;
 
   bridgeProc = spawn(
     'powershell.exe',
@@ -257,6 +293,7 @@ function startWinBridge() {
         const msg = JSON.parse(trimmed);
         if (msg.ready) {
           bridgeReady = true;
+          resolveBridgeWaiters(true);
           continue;
         }
         if (typeof msg.id === 'number') {
@@ -276,6 +313,7 @@ function startWinBridge() {
   bridgeProc.on('exit', () => {
     bridgeProc = null;
     bridgeReady = false;
+    resolveBridgeWaiters(false);
   });
 }
 
@@ -302,10 +340,18 @@ function formatSourceApp(raw?: string): string {
   if (!raw) return 'Windows Media';
   const lower = raw.toLowerCase();
   if (lower.includes('spotify')) return 'Spotify';
+  if (lower.includes('applemusic') || lower.includes('itunes')) return 'Apple Music';
+  if (lower.includes('ytmusic') || lower.includes('youtubemusic')) return 'YouTube Music';
   if (lower.includes('chrome')) return 'Google Chrome';
   if (lower.includes('msedge') || lower.includes('edge')) return 'Microsoft Edge';
+  if (lower.includes('brave')) return 'Brave';
+  if (lower.includes('coccoc')) return 'Cốc Cốc';
+  if (lower.includes('opera')) return 'Opera';
   if (lower.includes('firefox')) return 'Firefox';
   if (lower.includes('vlc')) return 'VLC Media Player';
+  if (lower.includes('potplayer')) return 'PotPlayer';
+  if (lower.includes('foobar')) return 'foobar2000';
+  if (lower.includes('zalo')) return 'Zalo';
   if (lower.includes('zune') || lower.includes('mediaplayer')) return 'Media Player';
   return raw.split('!').pop()?.replace(/\.exe$/i, '') || 'Windows Media';
 }
@@ -324,7 +370,7 @@ function getDefaultConfig(): AppConfig {
       system: { x: -2, y: 28, width: 306 }, // -2 = right-aligned
       desktop: { x: -5, y: -3, width: -1, height: 152 }, // -5 = centered bottom pair (right item, 16px gap)
     },
-    locked: false,
+    locked: true,
     snapToGrid: true,
     activePresetId: 'balanced',
     presets: [],
@@ -487,11 +533,13 @@ function getCpuPercent(): { percent: number; model: string; cores: number; speed
 
 function getAppIconPath(): string {
   const candidates = [
+    path.join(process.resourcesPath || '', 'app-icon.png'),
+    path.join(__dirname.replace(/app\.asar([\\/])/, 'app.asar.unpacked$1'), 'app-icon.png'),
     path.join(__dirname, 'app-icon.png'),
     path.join(process.cwd(), 'electron', 'app-icon.png'),
     path.join(process.cwd(), 'public', 'app-icon.png'),
   ];
-  return candidates.find((p) => fs.existsSync(p)) || '';
+  return candidates.find((p) => p && fs.existsSync(p)) || '';
 }
 
 function createTrayIcon(): Electron.NativeImage {
@@ -518,7 +566,6 @@ function sendTrayAction(type: string, payload?: string) {
 
 function rebuildTrayMenu() {
   if (!tray) return;
-  const locked = cachedConfig?.locked ?? false;
   const autoStart = cachedConfig?.general.autoStart ?? false;
   const hideIcons = cachedConfig?.general.hideDesktopIcons ?? false;
 
@@ -528,10 +575,8 @@ function rebuildTrayMenu() {
     { label: 'Cài đặt GlassWidgets', click: () => sendTrayAction('open-settings') },
     { type: 'separator' },
     {
-      label: 'Khóa vị trí',
-      type: 'checkbox',
-      checked: locked,
-      click: () => sendTrayAction('toggle-lock'),
+      label: 'Vị trí widget: Đã cố định',
+      enabled: false,
     },
     {
       label: 'Ẩn icon gốc Windows',
@@ -631,51 +676,150 @@ function isNativeImageVisible(img: Electron.NativeImage): boolean {
   return false;
 }
 
-async function resolveRealFileIcon(fullPath: string, isDir: boolean): Promise<string | undefined> {
-  const cached = iconCache.get(fullPath);
-  if (cached !== undefined) return cached || undefined;
+function expandWinEnvPath(raw?: string): string {
+  if (!raw) return '';
+  let s = raw.trim().replace(/^"(.*)"$/, '$1');
+  if (process.platform === 'win32') {
+    s = s.replace(/%([^%]+)%/g, (_m, varName: string) => {
+      const direct = process.env[varName];
+      if (direct) return direct;
+      const foundKey = Object.keys(process.env).find(
+        (k) => k.toLowerCase() === varName.toLowerCase()
+      );
+      return foundKey ? process.env[foundKey] || '' : _m;
+    });
+    s = s.replace(/\//g, '\\');
+  }
+  return s;
+}
 
-  const candidates: string[] = [];
-  if (!isDir && fullPath.toLowerCase().endsWith('.lnk') && process.platform === 'win32') {
+interface IconExtractHint {
+  path: string;
+  iconPath: string;
+  iconIndex: number;
+  targetPath: string;
+}
+
+function buildShortcutIconHint(fullPath: string, isDir: boolean): IconExtractHint {
+  const hint: IconExtractHint = {
+    path: fullPath,
+    iconPath: '',
+    iconIndex: 0,
+    targetPath: '',
+  };
+  if (isDir || process.platform !== 'win32') return hint;
+
+  const lower = fullPath.toLowerCase();
+  if (lower.endsWith('.lnk')) {
     try {
       const link = shell.readShortcutLink(fullPath);
-      if (link.icon && fs.existsSync(link.icon)) candidates.push(link.icon);
-      if (link.target && fs.existsSync(link.target)) candidates.push(link.target);
+      if (link.icon) {
+        const expanded = expandWinEnvPath(link.icon);
+        const commaIdx = expanded.lastIndexOf(',');
+        if (commaIdx > 2 && /^-?\d+$/.test(expanded.slice(commaIdx + 1).trim())) {
+          hint.iconPath = expanded.slice(0, commaIdx).trim();
+          hint.iconIndex = parseInt(expanded.slice(commaIdx + 1).trim(), 10) || 0;
+        } else {
+          hint.iconPath = expanded;
+          hint.iconIndex = typeof link.iconIndex === 'number' ? link.iconIndex : 0;
+        }
+      }
+      if (link.target) {
+        hint.targetPath = expandWinEnvPath(link.target);
+      }
     } catch {
-      // ignore shortcut parse errors
+      // IShellItemImageFactory in win-bridge still handles MSI / UWP / virtual .lnk
+    }
+  } else if (lower.endsWith('.url')) {
+    try {
+      const raw = fs.readFileSync(fullPath, 'utf8');
+      const iconMatch = raw.match(/^IconFile=(.+)$/im);
+      const idxMatch = raw.match(/^IconIndex=(-?\d+)$/im);
+      if (iconMatch?.[1]) {
+        hint.iconPath = expandWinEnvPath(iconMatch[1]);
+      }
+      if (idxMatch?.[1]) {
+        hint.iconIndex = parseInt(idxMatch[1], 10) || 0;
+      }
+    } catch {
+      // ignore read error
     }
   }
-  candidates.push(fullPath);
+  return hint;
+}
 
-  // 1. Try Electron app.getFileIcon on resolved target & original path, verifying non-transparent pixels
+async function resolveFileIconFallback(hint: IconExtractHint): Promise<string | undefined> {
+  const candidates = [hint.iconPath, hint.targetPath, hint.path].filter(
+    (c): c is string => Boolean(c) && fs.existsSync(c)
+  );
   for (const target of candidates) {
     try {
       const img = await app.getFileIcon(target, { size: 'large' });
       if (isNativeImageVisible(img)) {
-        const url = img.toDataURL();
-        if (iconCache.size > 500) iconCache.clear();
-        iconCache.set(fullPath, url);
-        return url;
+        return img.toDataURL();
       }
     } catch {
       // try next candidate
     }
   }
+  return undefined;
+}
 
-  // 2. Fallback: extract real Windows Shell icon via System.Drawing.Icon.ExtractAssociatedIcon
-  if (!isDir && process.platform === 'win32') {
-    for (const target of candidates) {
-      const res = await callWinBridge<{ dataUrl?: string }>({ cmd: 'icon', path: target }, 1500);
-      if (res?.dataUrl && res.dataUrl.length > 120) {
-        if (iconCache.size > 500) iconCache.clear();
-        iconCache.set(fullPath, res.dataUrl);
-        return res.dataUrl;
+async function resolveRealFileIconsBatch(
+  entries: Array<{ fullPath: string; isDir: boolean }>
+): Promise<Record<string, string>> {
+  const result: Record<string, string> = {};
+  const missing: Array<{ fullPath: string; isDir: boolean }> = [];
+
+  for (const entry of entries) {
+    const cached = iconCache.get(entry.fullPath);
+    if (cached) {
+      result[entry.fullPath] = cached;
+    } else {
+      missing.push(entry);
+    }
+  }
+
+  if (missing.length === 0) return result;
+
+  const hints = missing.map((m) => buildShortcutIconHint(m.fullPath, m.isDir));
+
+  // Primary on Windows: high-DPI 96x96 Win32 extractor (PrivateExtractIcons + IShellItemImageFactory)
+  if (process.platform === 'win32') {
+    const ready = await waitForWinBridge(6000);
+    if (ready) {
+      const CHUNK_SIZE = 8;
+      for (let i = 0; i < hints.length; i += CHUNK_SIZE) {
+        const chunk = hints.slice(i, i + CHUNK_SIZE);
+        const res = await callWinBridge<{ icons?: Record<string, string> }>(
+          { cmd: 'iconsBatch', items: chunk },
+          8000
+        );
+        if (res?.icons) {
+          for (const [p, url] of Object.entries(res.icons)) {
+            if (url && url.length > 100) {
+              if (iconCache.size > 800) iconCache.clear();
+              iconCache.set(p, url);
+              result[p] = url;
+            }
+          }
+        }
       }
     }
   }
 
-  iconCache.set(fullPath, '');
-  return undefined;
+  // Fallback for non-Windows or any icon still unresolved
+  for (const hint of hints) {
+    if (result[hint.path]) continue;
+    const url = await resolveFileIconFallback(hint);
+    if (url) {
+      if (iconCache.size > 800) iconCache.clear();
+      iconCache.set(hint.path, url);
+      result[hint.path] = url;
+    }
+  }
+
+  return result;
 }
 
 async function listDrivesWindows(): Promise<DesktopItem[]> {
@@ -792,11 +936,20 @@ function registerIpcHandlers() {
       lastBridgeData = polled;
     }
 
+    const liveCpuPercent =
+      typeof lastBridgeData.cpuPercent === 'number' && lastBridgeData.cpuPercent >= 0
+        ? Math.max(0, Math.min(100, Math.round(lastBridgeData.cpuPercent)))
+        : cpu.percent;
+    const liveCpuSpeedGhz =
+      typeof lastBridgeData.cpuSpeedGhz === 'number' && lastBridgeData.cpuSpeedGhz > 0
+        ? Number(lastBridgeData.cpuSpeedGhz.toFixed(2))
+        : cpu.speedGhz;
+
     return {
-      cpuPercent: cpu.percent,
+      cpuPercent: liveCpuPercent,
       cpuModel: cpu.model,
       cpuCores: cpu.cores,
-      cpuSpeedGhz: cpu.speedGhz,
+      cpuSpeedGhz: liveCpuSpeedGhz,
       ramUsedGb: Number((usedMem / 1024 ** 3).toFixed(1)),
       ramTotalGb: Number((totalMem / 1024 ** 3).toFixed(1)),
       ramPercent: Math.round((usedMem / totalMem) * 100),
@@ -811,64 +964,343 @@ function registerIpcHandlers() {
     };
   });
 
-const coverFallbackCache = new Map<string, string>();
-const coverFetching = new Set<string>();
+function normalizeMatchText(s: string): string {
+  return s
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 
-async function lookupFallbackCover(key: string, title: string, artist: string) {
-  if (coverFallbackCache.has(key) || coverFetching.has(key)) return;
-  coverFetching.add(key);
+function cleanTrackTitle(raw: string): string {
+  return (
+    raw
+      .replace(/\s*[-–—|]\s*YouTube(\s+Music)?\s*$/i, '')
+      .replace(
+        /\s*[\(\[](?:official\s*(?:music\s*)?video|official\s*mv|official\s*audio|mv|lyrics?|lyric\s*video|audio|visualizer|hd|4k|prod\.?[^\)\]]*)[\)\]]/gi,
+        ''
+      )
+      .replace(/\s*\|\s*.*$/g, '')
+      .trim() || raw.trim()
+  );
+}
+
+function titlesMatchStrongly(a: string, b: string): boolean {
+  const na = normalizeMatchText(a);
+  const nb = normalizeMatchText(b);
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  if ((na.length >= 4 && nb.includes(na)) || (nb.length >= 4 && na.includes(nb))) {
+    const ratio = Math.min(na.length, nb.length) / Math.max(na.length, nb.length);
+    if (ratio >= 0.55) return true;
+  }
+  const ta = new Set(na.split(' ').filter((w) => w.length >= 2));
+  const tb = new Set(nb.split(' ').filter((w) => w.length >= 2));
+  if (ta.size === 0 || tb.size === 0) return false;
+  let overlap = 0;
+  for (const w of ta) if (tb.has(w)) overlap++;
+  return overlap / Math.min(ta.size, tb.size) >= 0.75;
+}
+
+function parseWebTitleArtist(rawTitle: string, rawArtist: string): {
+  title: string;
+  artist: string;
+  altTitle?: string;
+  altArtist?: string;
+} {
+  const cleanedRaw = rawTitle
+    .replace(/\s*[-–—|]\s*YouTube(\s+Music)?\s*$/i, '')
+    .replace(
+      /\s*[\(\[](?:official\s*(?:music\s*)?video|official\s*mv|official\s*audio|mv|lyrics?|lyric\s*video|audio|visualizer|hd|4k|prod\.?[^\)\]]*)[\)\]]/gi,
+      ''
+    )
+    .trim();
+  const cleanArt = rawArtist
+    .replace(/\s*-\s*Topic$/i, '')
+    .replace(/\s*(?:Official|VEVO|Music|Channel)$/i, '')
+    .trim();
+
+  // Check for "Part A - Part B" or "Part A | Part B" patterns common on YouTube / web players
+  const sepMatch = cleanedRaw.match(/^(.{2,60}?)\s*(?:[-–—]|\|)\s*(.{2,80})$/);
+  if (sepMatch) {
+    const p1 = sepMatch[1].trim();
+    const p2 = sepMatch[2].replace(/\s*\|\s*.*$/, '').trim();
+    if (!cleanArt) {
+      return { title: p1, artist: p2, altTitle: p2, altArtist: p1 };
+    }
+    // If one side matches known channel/artist, the other side is the actual song title!
+    if (titlesMatchStrongly(cleanArt, p1)) {
+      return { title: p2, artist: cleanArt, altTitle: cleanedRaw, altArtist: cleanArt };
+    }
+    if (titlesMatchStrongly(cleanArt, p2)) {
+      return { title: p1, artist: cleanArt, altTitle: cleanedRaw, altArtist: cleanArt };
+    }
+  }
+
+  return { title: cleanTrackTitle(cleanedRaw), artist: cleanArt };
+}
+
+const verifiedMetaCache = new Map<string, { coverUrl?: string; artist?: string }>();
+const verifiedMetaPending = new Set<string>();
+
+async function lookupVerifiedArtwork(
+  key: string,
+  rawTitle: string,
+  rawArtist: string,
+  durationSec: number
+) {
+  if (verifiedMetaCache.has(key) || verifiedMetaPending.has(key)) return;
+  verifiedMetaPending.add(key);
   try {
-    const cleanTitle = title.replace(/\s*[-|]\s*YouTube.*$/i, '').trim();
-    const term = encodeURIComponent(`${cleanTitle} ${artist || ''}`.trim());
-    const res = await fetch(`https://itunes.apple.com/search?term=${term}&entity=song&limit=1`);
-    if (res.ok) {
-      const json = (await res.json()) as { results?: Array<{ artworkUrl100?: string }> };
-      const art = json.results?.[0]?.artworkUrl100?.replace('100x100bb', '300x300bb');
-      if (art) {
-        coverFallbackCache.set(key, art);
-        return;
+    const isGenericRawArtist =
+      !rawArtist.trim() ||
+      /^(Google Chrome|Microsoft Edge|Firefox|Brave|Opera|Cốc Cốc|VLC Media Player|Windows Media|Media Player)$/i.test(
+        rawArtist.trim()
+      );
+    const parsed = parseWebTitleArtist(rawTitle, isGenericRawArtist ? '' : rawArtist);
+    const title = parsed.title;
+    const artist = parsed.artist;
+    const hasArtistHint = Boolean(artist);
+
+    // Skip very long videos/podcasts (>15 min) when no artist is known to avoid false song matches
+    if (!hasArtistHint && durationSec > 900) {
+      verifiedMetaCache.set(key, {});
+      return;
+    }
+
+    const queries: string[] = [];
+    if (hasArtistHint) queries.push(`${title} ${artist}`);
+    if (parsed.altTitle && parsed.altArtist) queries.push(`${parsed.altTitle} ${parsed.altArtist}`);
+    if (!queries.includes(title)) queries.push(title);
+
+    const checkMatch = (cTitle: string, cArtist: string, cDur: number): boolean => {
+      const titleHit =
+        titlesMatchStrongly(title, cTitle) ||
+        (parsed.altTitle ? titlesMatchStrongly(parsed.altTitle, cTitle) : false);
+      if (!titleHit) return false;
+
+      const artistHit =
+        (hasArtistHint && titlesMatchStrongly(artist, cArtist)) ||
+        (parsed.altArtist ? titlesMatchStrongly(parsed.altArtist, cArtist) : false);
+      const strictDurHit = durationSec >= 30 && cDur > 0 && Math.abs(cDur - durationSec) <= 6;
+      const looseDurHit = durationSec >= 30 && cDur > 0 && Math.abs(cDur - durationSec) <= 12;
+      const exactTitle =
+        normalizeMatchText(title) === normalizeMatchText(cTitle) ||
+        (parsed.altTitle ? normalizeMatchText(parsed.altTitle) === normalizeMatchText(cTitle) : false);
+
+      // Strict anti-false-positive rules:
+      // - If we know the artist (or parsed "Artist - Title"): require BOTH title + artist (and reasonable duration if available)
+      // - If artist is completely blank (e.g. webpage without MediaSession): require BOTH exact title AND exact duration (±6s)
+      if (artistHit) {
+        return durationSec <= 0 || cDur <= 0 || looseDurHit;
+      }
+      return !hasArtistHint && exactTitle && strictDurHit;
+    };
+
+    // 1. Deezer public search API (fast, crisp 500x500 cover_big + artist avatar)
+    for (const q of queries) {
+      try {
+        const res = await fetch(
+          `https://api.deezer.com/search?limit=8&q=${encodeURIComponent(q)}`
+        );
+        if (!res.ok) continue;
+        const json = (await res.json()) as {
+          data?: Array<{
+            title?: string;
+            duration?: number;
+            artist?: { name?: string; picture_medium?: string };
+            album?: { cover_medium?: string; cover_big?: string };
+          }>;
+        };
+        const matches = (json.data || []).filter((cand) => {
+          const cover = cand.album?.cover_big || cand.album?.cover_medium || cand.artist?.picture_medium;
+          return Boolean(cover) && checkMatch(cand.title || '', cand.artist?.name || '', cand.duration || 0);
+        });
+        if (matches.length > 0) {
+          matches.sort((a, b) =>
+            durationSec > 0
+              ? Math.abs((a.duration || durationSec) - durationSec) -
+                Math.abs((b.duration || durationSec) - durationSec)
+              : 0
+          );
+          const best = matches[0];
+          const cover = best.album?.cover_big || best.album?.cover_medium || best.artist?.picture_medium;
+          verifiedMetaCache.set(key, {
+            coverUrl: cover,
+            artist: isGenericRawArtist && best.artist?.name ? best.artist.name : undefined,
+          });
+          return;
+        }
+      } catch {
+        // try next source
       }
     }
-    coverFallbackCache.set(key, '');
-  } catch {
-    coverFallbackCache.set(key, '');
+
+    // 2. NetEase Cloud Music (excellent Vietnamese V-Pop/V-Rap + Asian + International album covers!)
+    for (const q of queries) {
+      try {
+        const neHeaders = { 'User-Agent': 'Mozilla/5.0', Referer: 'https://music.163.com/' };
+        const res = await fetch(
+          `https://music.163.com/api/search/get?s=${encodeURIComponent(q)}&type=1&limit=6`,
+          { headers: neHeaders }
+        );
+        if (!res.ok) continue;
+        const json = (await res.json()) as {
+          result?: {
+            songs?: Array<{
+              id: number;
+              name?: string;
+              duration?: number;
+              artists?: Array<{ name?: string }>;
+            }>;
+          };
+        };
+        const matches = (json?.result?.songs || []).filter((sg) =>
+          checkMatch(sg.name || '', sg.artists?.[0]?.name || '', (sg.duration || 0) / 1000)
+        );
+        if (matches.length > 0) {
+          matches.sort((a, b) =>
+            durationSec > 0
+              ? Math.abs(((a.duration || 0) / 1000 || durationSec) - durationSec) -
+                Math.abs(((b.duration || 0) / 1000 || durationSec) - durationSec)
+              : 0
+          );
+          const best = matches[0];
+          const dRes = await fetch(
+            `https://music.163.com/api/song/detail/?id=${best.id}&ids=[${best.id}]`,
+            { headers: neHeaders }
+          );
+          if (dRes.ok) {
+            const dJson = (await dRes.json()) as {
+              songs?: Array<{ album?: { picUrl?: string } }>;
+            };
+            const pic = dJson?.songs?.[0]?.album?.picUrl;
+            if (pic) {
+              const securePic = pic.replace(/^http:\/\//i, 'https://') + '?param=300y300';
+              verifiedMetaCache.set(key, {
+                coverUrl: securePic,
+                artist: isGenericRawArtist && best.artists?.[0]?.name ? best.artists[0].name : undefined,
+              });
+              return;
+            }
+          }
+        }
+      } catch {
+        // try iTunes
+      }
+    }
+
+    // 3. iTunes Search API
+    for (const q of queries) {
+      try {
+        const res = await fetch(
+          `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=song&limit=8`
+        );
+        if (!res.ok) continue;
+        const json = (await res.json()) as {
+          results?: Array<{
+            trackName?: string;
+            artistName?: string;
+            trackTimeMillis?: number;
+            artworkUrl100?: string;
+          }>;
+        };
+        const matches = (json.results || []).filter((cand) => {
+          const cover = cand.artworkUrl100?.replace('100x100bb', '300x300bb');
+          return (
+            Boolean(cover) &&
+            checkMatch(
+              cand.trackName || '',
+              cand.artistName || '',
+              cand.trackTimeMillis ? cand.trackTimeMillis / 1000 : 0
+            )
+          );
+        });
+        if (matches.length > 0) {
+          const best = matches[0];
+          verifiedMetaCache.set(key, {
+            coverUrl: best.artworkUrl100?.replace('100x100bb', '300x300bb'),
+            artist: isGenericRawArtist && best.artistName ? best.artistName : undefined,
+          });
+          return;
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    verifiedMetaCache.set(key, {});
   } finally {
-    coverFetching.delete(key);
+    verifiedMetaPending.delete(key);
   }
 }
 
   ipcMain.handle('media:state', (): MusicTrack | null => {
     const m = lastBridgeData.media;
     if (!m || !m.hasMedia || !m.title) return null;
-    const trackKey = `${m.title}|${m.artist || ''}`;
+
+    const sourceLabel = formatSourceApp(m.source);
+    const displayTitle =
+      m.title.replace(/\s*[-–—|]\s*YouTube(\s+Music)?\s*$/i, '').trim() || m.title.trim();
+    const rawArtist = (m.artist || '').trim();
+    const durationSec = m.durationSec || 0;
+
+    // Compensate for IPC transit delay so lyrics stay tightly locked to real playback time
+    let positionSec = m.positionSec || 0;
+    if (m.isPlaying && m.sampledAtMs) {
+      const transitSec = Math.max(0, Math.min(3, (Date.now() - m.sampledAtMs) / 1000));
+      positionSec = durationSec > 0 ? Math.min(durationSec, positionSec + transitSec) : positionSec + transitSec;
+    }
+
     let coverUrl = m.coverUrl || undefined;
+    let artist = rawArtist || sourceLabel;
+
+    // Only when SMTC genuinely has no thumbnail, run strictly verified cover lookup
     if (!coverUrl) {
-      const cached = coverFallbackCache.get(trackKey);
+      const metaKey = `${displayTitle}|${rawArtist}|${Math.round(durationSec)}`;
+      const cached = verifiedMetaCache.get(metaKey);
       if (cached) {
-        coverUrl = cached;
+        if (cached.coverUrl) coverUrl = cached.coverUrl;
+        if (!rawArtist && cached.artist) artist = cached.artist;
       } else {
-        lookupFallbackCover(trackKey, m.title, m.artist || '');
+        lookupVerifiedArtwork(metaKey, displayTitle, rawArtist, durationSec);
       }
     }
+
     return {
-      id: `${m.title}-${m.artist || ''}`,
+      id: `${m.source || ''}-${displayTitle}-${rawArtist || sourceLabel}`,
       hasMedia: true,
-      title: m.title,
-      artist: m.artist || 'Không rõ nghệ sĩ',
+      title: displayTitle,
+      artist,
       album: m.album || '',
-      durationSec: m.durationSec || 0,
-      positionSec: m.positionSec || 0,
+      durationSec,
+      positionSec: Number(positionSec.toFixed(2)),
       isPlaying: Boolean(m.isPlaying),
       coverGradient: 'linear-gradient(135deg, #38f9d7 0%, #4facfe 48%, #a855f7 100%)',
       coverUrl,
-      source: formatSourceApp(m.source),
+      source: sourceLabel,
+      canPlayPause: m.canPlayPause !== false,
+      canNext: m.canNext !== false,
+      canPrev: m.canPrev !== false,
+      canSeek: m.canSeek !== false,
     };
   });
 
   ipcMain.handle(
     'media:control',
     async (_e, action: 'toggle' | 'next' | 'prev' | 'seek', value?: number) => {
-      const res = await callWinBridge<{ ok: boolean }>({ cmd: 'media', action, value });
+      const res = await callWinBridge<{
+        ok: boolean;
+        reason?: string;
+        media?: WinBridgePollResult['media'];
+      }>({ cmd: 'media', action, value }, 3500);
+      if (res?.media) {
+        lastBridgeData.media = res.media;
+      }
       return Boolean(res?.ok);
     }
   );
@@ -974,8 +1406,6 @@ async function lookupFallbackCover(key: string, title: string, artist: string) {
             const displayName =
               isDir || opts?.showExtensions || !ext ? name : name.slice(0, -ext.length);
 
-            const iconDataUrl = await resolveRealFileIcon(fullPath, isDir);
-
             items.push({
               id: fullPath,
               name,
@@ -988,8 +1418,16 @@ async function lookupFallbackCover(key: string, title: string, artist: string) {
               isHidden: name.startsWith('.'),
               size,
               mtimeMs,
-              iconDataUrl,
             });
+          }
+        }
+
+        const iconsMap = await resolveRealFileIconsBatch(
+          items.map((it) => ({ fullPath: it.path, isDir: it.isDir }))
+        );
+        for (const it of items) {
+          if (iconsMap[it.path]) {
+            it.iconDataUrl = iconsMap[it.path];
           }
         }
 
@@ -1094,14 +1532,18 @@ async function lookupFallbackCover(key: string, title: string, artist: string) {
     return apps;
   });
 
-  // On-demand icon loader for paginated app list (5 apps at a time -> instant UI)
+  // On-demand batch icon loader for paginated app list (single fast Win32 RPC call)
   ipcMain.handle('fs:getIconsForPaths', async (_e, paths: string[]) => {
-    const out: Record<string, string> = {};
-    for (const p of paths) {
-      const icon = await resolveRealFileIcon(p, false);
-      if (icon) out[p] = icon;
-    }
-    return out;
+    const entries = paths.map((p) => {
+      let isDir = false;
+      try {
+        isDir = fs.statSync(p).isDirectory();
+      } catch {
+        // ignore
+      }
+      return { fullPath: p, isDir };
+    });
+    return resolveRealFileIconsBatch(entries);
   });
 
   ipcMain.handle(
@@ -1410,18 +1852,164 @@ async function lookupFallbackCover(key: string, title: string, artist: string) {
     }
   });
 
-  ipcMain.handle('lyrics:fetch', async (_e, title: string, artist: string) => {
-    try {
-      await fsp.mkdir(LYRICS_DIR, { recursive: true });
-      const url = `https://lrclib.net/api/get?track_name=${encodeURIComponent(title)}&artist_name=${encodeURIComponent(artist)}`;
-      const res = await fetch(url, { headers: { 'User-Agent': 'GlassWidgetsAura/2.0' } });
-      if (!res.ok) return null;
-      const data = (await res.json()) as { syncedLyrics?: string; plainLyrics?: string };
-      return { syncedLyrics: data.syncedLyrics, plainLyrics: data.plainLyrics };
-    } catch {
-      return null;
+  ipcMain.handle(
+    'lyrics:fetch',
+    async (_e, title: string, artist: string, durationSec?: number) => {
+      try {
+        await fsp.mkdir(LYRICS_DIR, { recursive: true });
+        const headers = { 'User-Agent': 'GlassWidgetsAura/2.0' };
+        const cleanTitle = cleanTrackTitle(title);
+        const cleanArtist = artist.replace(/\s*-\s*Topic$/i, '').trim();
+        const isGenericSource =
+          !cleanArtist ||
+          /^(Google Chrome|Microsoft Edge|Firefox|Brave|Opera|Cốc Cốc|VLC Media Player|Windows Media|Media Player)$/i.test(
+            cleanArtist
+          );
+        const targetDur = typeof durationSec === 'number' && durationSec > 0 ? durationSec : 0;
+
+        const pickBestDuration = <T extends { duration?: number }>(list: T[]): T | undefined => {
+          if (list.length === 0) return undefined;
+          if (!targetDur) return list[0];
+          const sorted = [...list].sort(
+            (a, b) =>
+              Math.abs((a.duration || targetDur) - targetDur) -
+              Math.abs((b.duration || targetDur) - targetDur)
+          );
+          return sorted[0];
+        };
+
+        let fallbackPlain: string | undefined;
+
+        // 1. LRCLIB /api/get (with duration when available for exact studio/MV cut)
+        if (!isGenericSource) {
+          try {
+            const durParam = targetDur ? `&duration=${Math.round(targetDur)}` : '';
+            const getUrl = `https://lrclib.net/api/get?track_name=${encodeURIComponent(cleanTitle)}&artist_name=${encodeURIComponent(cleanArtist)}${durParam}`;
+            const res = await fetch(getUrl, { headers });
+            if (res.ok) {
+              const data = (await res.json()) as { syncedLyrics?: string; plainLyrics?: string };
+              if (data.syncedLyrics?.trim()) {
+                return { syncedLyrics: data.syncedLyrics, plainLyrics: data.plainLyrics };
+              }
+              if (data.plainLyrics?.trim()) fallbackPlain = data.plainLyrics;
+            }
+          } catch {
+            // continue to search
+          }
+        }
+
+        // 2. LRCLIB /api/search — pick closest duration match WITH syncedLyrics
+        const lrcQueries = !isGenericSource
+          ? [
+              `track_name=${encodeURIComponent(cleanTitle)}&artist_name=${encodeURIComponent(cleanArtist)}`,
+              `q=${encodeURIComponent(`${cleanTitle} ${cleanArtist}`)}`,
+            ]
+          : [`q=${encodeURIComponent(cleanTitle)}`];
+
+        for (const qs of lrcQueries) {
+          try {
+            const res = await fetch(`https://lrclib.net/api/search?${qs}`, { headers });
+            if (!res.ok) continue;
+            const list = (await res.json()) as Array<{
+              trackName?: string;
+              artistName?: string;
+              syncedLyrics?: string;
+              plainLyrics?: string;
+              duration?: number;
+            }>;
+            if (!Array.isArray(list) || list.length === 0) continue;
+
+            const syncedList = list.filter(
+              (r) =>
+                Boolean(r.syncedLyrics && r.syncedLyrics.trim()) &&
+                (!targetDur || !r.duration || Math.abs(r.duration - targetDur) <= 18)
+            );
+            const bestSynced = pickBestDuration(syncedList);
+            if (bestSynced?.syncedLyrics) {
+              return { syncedLyrics: bestSynced.syncedLyrics, plainLyrics: bestSynced.plainLyrics };
+            }
+            if (!fallbackPlain) {
+              const plainBest = pickBestDuration(
+                list.filter((r) => Boolean(r.plainLyrics && r.plainLyrics.trim()))
+              );
+              if (plainBest?.plainLyrics) fallbackPlain = plainBest.plainLyrics;
+            }
+          } catch {
+            // try next query
+          }
+        }
+
+        // 3. NetEase Cloud Music public synced LRC (huge Vietnamese V-Pop/V-Rap + International millisecond-synced catalog!)
+        try {
+          const neQuery = isGenericSource ? cleanTitle : `${cleanTitle} ${cleanArtist}`;
+          const neHeaders = {
+            'User-Agent': 'Mozilla/5.0',
+            Referer: 'https://music.163.com/',
+          };
+          const sRes = await fetch(
+            `https://music.163.com/api/search/get?s=${encodeURIComponent(neQuery)}&type=1&limit=6`,
+            { headers: neHeaders }
+          );
+          if (sRes.ok) {
+            const sJson = (await sRes.json()) as {
+              result?: {
+                songs?: Array<{
+                  id: number;
+                  name?: string;
+                  duration?: number;
+                  artists?: Array<{ name?: string }>;
+                }>;
+              };
+            };
+            const songs = (sJson?.result?.songs || []).filter((sg) => {
+              if (!sg.name || !titlesMatchStrongly(cleanTitle, sg.name)) return false;
+              const sgDur = sg.duration ? sg.duration / 1000 : 0;
+              if (targetDur > 0 && sgDur > 0 && Math.abs(sgDur - targetDur) > 15) return false;
+              if (!isGenericSource && sg.artists?.length) {
+                const anyArtistMatch = sg.artists.some((a) =>
+                  titlesMatchStrongly(cleanArtist, a.name || '')
+                );
+                if (!anyArtistMatch && !(targetDur > 0 && Math.abs(sgDur - targetDur) <= 5)) {
+                  return false;
+                }
+              }
+              return true;
+            });
+
+            const bestSong = pickBestDuration(
+              songs.map((sg) => ({ ...sg, duration: sg.duration ? sg.duration / 1000 : undefined }))
+            );
+            if (bestSong) {
+              const lRes = await fetch(
+                `https://music.163.com/api/song/lyric?id=${bestSong.id}&lv=1`,
+                { headers: neHeaders }
+              );
+              if (lRes.ok) {
+                const lJson = (await lRes.json()) as { lrc?: { lyric?: string } };
+                const rawLrc = lJson?.lrc?.lyric || '';
+                if (/\[\d{1,3}:\d{2}/.test(rawLrc)) {
+                  // Strip Chinese metadata credit lines (作词 / 作曲 / 编曲 / 制作人)
+                  const cleanedLrc = rawLrc
+                    .split(/\r?\n/)
+                    .filter((line) => !/\]\s*(?:作词|作曲|编曲|制作人|混音|母带|录音)\s*[:：]/.test(line))
+                    .join('\n');
+                  if (cleanedLrc.trim()) {
+                    return { syncedLyrics: cleanedLrc, plainLyrics: fallbackPlain };
+                  }
+                }
+              }
+            }
+          }
+        } catch {
+          // ignore NetEase error
+        }
+
+        return fallbackPlain ? { plainLyrics: fallbackPlain } : null;
+      } catch {
+        return null;
+      }
     }
-  });
+  );
 
   ipcMain.handle('app:notify', (_e, title: string, body: string) => {
     if (Notification.isSupported()) {
@@ -1471,6 +2059,9 @@ if (!gotLock) {
   });
 
   app.whenReady().then(async () => {
+    if (process.platform === 'win32') {
+      app.setAppUserModelId('com.glasswidgets.aura');
+    }
     const cfg = await loadConfig();
     startWinBridge();
     registerIpcHandlers();

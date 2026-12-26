@@ -867,12 +867,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="flex items-center justify-between px-5 py-4">
                     <div className="flex items-center gap-3 text-[14px] font-bold">
                       <Lock className="h-4 w-4" style={{ color: 'var(--sys-accent)' }} />
-                      <span>Khóa vị trí widget</span>
+                      <div>
+                        <div>Khóa vị trí widget</div>
+                        <div className="sys-muted text-[11.5px] font-normal">
+                          Widget luôn được cố định trên màn hình chính, không thể kéo thả.
+                        </div>
+                      </div>
                     </div>
-                    <PillToggle
-                      checked={draft.locked}
-                      onChange={(val) => setDraft((p) => ({ ...p, locked: val }))}
-                    />
+                    <span
+                      style={{ color: 'var(--sys-accent)' }}
+                      className="rounded-full bg-white/10 px-3 py-1 text-[12px] font-semibold"
+                    >
+                      Đang cố định
+                    </span>
                   </div>
 
                   <div className="flex items-center justify-between px-5 py-4">

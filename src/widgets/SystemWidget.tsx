@@ -119,7 +119,9 @@ export const SystemWidget: React.FC<SystemWidgetProps> = ({
               <span className="text-[10px] font-medium text-white/60">CPU</span>
             </div>
           </div>
-          <span className="text-[11.5px] text-white/65">{metrics.cpuSpeedGhz} GHz</span>
+          <span className="font-mono text-[11.5px] tabular-nums text-white/65">
+            {metrics.cpuSpeedGhz.toFixed(2)} GHz
+          </span>
         </div>
 
         {/* RAM Ring */}
