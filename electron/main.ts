@@ -776,7 +776,7 @@ function rebuildTrayMenu() {
               }
               bridgeProc = null;
             }
-            autoUpdater.quitAndInstall(false, true);
+            autoUpdater.quitAndInstall(true, true);
           },
         }
       : updateStatus.state === 'downloading'
@@ -2317,7 +2317,7 @@ async function lookupVerifiedArtwork(
       }
       bridgeProc = null;
     }
-    autoUpdater.quitAndInstall(false, true);
+    autoUpdater.quitAndInstall(true, true);
   });
 
   ipcMain.handle('app:quit', () => {

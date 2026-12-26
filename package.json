@@ -10,7 +10,7 @@
     "build:electron": "esbuild electron/main.ts --bundle --platform=node --format=cjs --external:electron --external:electron-updater --outfile=dist-electron/main.cjs && esbuild electron/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/preload.cjs && node -e \"const fs=require('fs');['win-bridge.ps1','app-icon.png','app-icon.ico'].forEach(f=>fs.copyFileSync('electron/'+f,'dist-electron/'+f))\"",
     "build": "vite build && npm run build:electron",
     "start": "npm run build && node scripts/run-electron.cjs .",
-    "dist": "npm run build && electron-builder --win nsis",
+    "dist": "npm run build && electron-builder --win nsis --publish never",
     "dist:publish": "npm run build && electron-builder --win nsis --publish always",
     "typecheck": "tsc --noEmit"
   },

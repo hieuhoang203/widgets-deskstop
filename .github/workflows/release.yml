@@ -29,8 +29,14 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
-      - name: Build NSIS Installer
+      - name: Build NSIS Installer (without parallel auto-publish)
         run: npm run dist
+
+      - name: Verify release artifacts
+        shell: pwsh
+        run: |
+          Get-ChildItem release -File
+          if (-not (Test-Path release/latest.yml)) { throw "Missing release/latest.yml" }
 
       - name: Publish Single GitHub Release (Atomic)
         uses: softprops/action-gh-release@v2
