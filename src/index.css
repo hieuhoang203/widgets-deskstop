@@ -145,6 +145,23 @@
   background: rgba(255, 255, 255, 0.38);
 }
 
+/* Sleek ultra-thin horizontal scrollbar for compact Desktop Dock */
+.dock-scroll::-webkit-scrollbar {
+  height: 4px;
+}
+.dock-scroll::-webkit-scrollbar-track {
+  background: transparent;
+  margin: 0 18px;
+}
+.dock-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
+  transition: background 180ms ease;
+}
+.dock-scroll:hover::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.36);
+}
+
 @keyframes floatSlow {
   0%, 100% { transform: translateY(0px); }
   50% { transform: translateY(-4px); }

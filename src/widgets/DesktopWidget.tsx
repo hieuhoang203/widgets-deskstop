@@ -84,6 +84,7 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = ({
   const containerRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const pathInputRef = useRef<HTMLInputElement>(null);
+  const wheelAnimRef = useRef<{ rafId: number; target: number | null }>({ rafId: 0, target: null });
 
   const [specialPaths, setSpecialPaths] = useState({
     desktop: 'C:\\Users\\Demo\\Desktop',
@@ -886,6 +887,63 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = ({
     }
   }, [compactDock, selectedIds.size]);
 
+  // Smooth non-passive mouse-wheel horizontal scroll anywhere over the compact Desktop Dock
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container || !compactDock) return;
+
+    const anim = wheelAnimRef.current;
+
+    const step = () => {
+      const el = gridAreaRef.current;
+      if (!el || anim.target === null) {
+        anim.rafId = 0;
+        return;
+      }
+      const diff = anim.target - el.scrollLeft;
+      if (Math.abs(diff) < 0.75) {
+        el.scrollLeft = anim.target;
+        anim.target = null;
+        anim.rafId = 0;
+        return;
+      }
+      el.scrollLeft += diff * 0.24;
+      anim.rafId = requestAnimationFrame(step);
+    };
+
+    const onNativeWheel = (e: WheelEvent) => {
+      const el = gridAreaRef.current;
+      if (!el) return;
+      const targetNode = e.target as HTMLElement | null;
+      if (targetNode?.closest('[data-dock-sidebar="true"], [data-dock-popover="true"]')) {
+        return;
+      }
+      const maxScroll = el.scrollWidth - el.clientWidth;
+      if (maxScroll <= 1) return;
+
+      const raw = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+      if (raw === 0) return;
+
+      e.preventDefault();
+      const px = e.deltaMode === 1 ? raw * 36 : e.deltaMode === 2 ? raw * el.clientWidth : raw;
+      const base = anim.target !== null ? anim.target : el.scrollLeft;
+      anim.target = Math.max(0, Math.min(maxScroll, base + px * 1.15));
+      if (!anim.rafId) {
+        anim.rafId = requestAnimationFrame(step);
+      }
+    };
+
+    container.addEventListener('wheel', onNativeWheel, { passive: false });
+    return () => {
+      container.removeEventListener('wheel', onNativeWheel);
+      if (anim.rafId) {
+        cancelAnimationFrame(anim.rafId);
+        anim.rafId = 0;
+      }
+      anim.target = null;
+    };
+  }, [compactDock]);
+
   const handleItemClick = (item: DesktopItem, idx: number, e: React.MouseEvent) => {
     e.stopPropagation();
     // In compact dock mode, single-click does nothing (no bottom action bar / sticky selection)
@@ -1409,6 +1467,7 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = ({
         {sidebarOpen && (
           <div
             data-no-drag="true"
+            data-dock-sidebar="true"
             className="glass-scroll flex w-44 shrink-0 flex-col gap-1 overflow-y-auto border-r border-white/10 bg-black/15 p-2.5 text-[12px]"
           >
             <div className="px-2 py-1 text-[10px] font-semibold tracking-wider text-white/50 uppercase">
@@ -1490,11 +1549,6 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = ({
             setItemMenu(null);
             setMoreMenuOpen(false);
           }}
-          onWheel={(e) => {
-            if (compactDock && gridAreaRef.current && Math.abs(e.deltaY) > 0) {
-              gridAreaRef.current.scrollLeft += e.deltaY;
-            }
-          }}
           onDragOver={(e) => {
             e.preventDefault();
             e.dataTransfer.dropEffect = 'copy';
@@ -1510,10 +1564,10 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = ({
               loadDirectory(currentPath, false);
             }
           }}
-          className={`glass-scroll relative flex-1 ${
+          className={`relative flex-1 ${
             compactDock
-              ? 'overflow-x-auto overflow-y-hidden px-5 pt-2 pb-3.5'
-              : 'overflow-y-auto px-5 py-4'
+              ? 'dock-scroll overflow-x-auto overflow-y-hidden pt-1.5 pb-2.5'
+              : 'glass-scroll overflow-y-auto px-5 py-4'
           }`}
         >
           {/* Rubber-band rectangle */}
@@ -1544,7 +1598,7 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = ({
             <div
               className={
                 compactDock
-                  ? 'flex h-full items-center justify-around gap-3.5'
+                  ? 'flex h-full w-max min-w-full items-center justify-evenly gap-3 px-4'
                   : 'grid gap-2.5'
               }
               style={
