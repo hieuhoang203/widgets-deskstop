@@ -7,6 +7,7 @@ import {
   Check,
   ChevronRight,
   Clock,
+  Download,
   FileText,
   Info,
   LayoutGrid,
@@ -19,12 +20,20 @@ import {
   Palette,
   Plus,
   Power,
+  RefreshCw,
   RotateCcw,
   Sliders,
   SlidersHorizontal,
   X,
 } from 'lucide-react';
-import type { AppConfig, DisplayInfo, SystemThemeInfo, WidgetKey, WidgetScale } from '../types';
+import type {
+  AppConfig,
+  DisplayInfo,
+  SystemThemeInfo,
+  UpdateStatus,
+  WidgetKey,
+  WidgetScale,
+} from '../types';
 import {
   buildSystemThemeVars,
   CheckBoxSquare,
@@ -39,6 +48,9 @@ interface SettingsModalProps {
   config: AppConfig;
   displays: DisplayInfo[];
   systemTheme: SystemThemeInfo;
+  updateStatus: UpdateStatus;
+  onCheckUpdates: () => void;
+  onInstallUpdate: () => void;
   onSave: (next: AppConfig, centeredKeys: WidgetKey[]) => void;
   onClose: () => void;
   onResetPositions: () => void;
@@ -61,6 +73,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   config,
   displays,
   systemTheme,
+  updateStatus,
+  onCheckUpdates,
+  onInstallUpdate,
   onSave,
   onClose,
   onResetPositions,
@@ -244,9 +259,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <ChevronRight className="h-4 w-4 opacity-55" />
             </button>
 
-            <div className="sys-muted flex items-center gap-2 px-2.5 text-[11.5px]">
-              <GlassLogoMark size="sm" />
-              <span>Phiên bản 2.0.0</span>
+            <div className="sys-muted flex items-center justify-between px-2.5 text-[11.5px]">
+              <span className="flex items-center gap-2">
+                <GlassLogoMark size="sm" />
+                <span>Phiên bản {updateStatus.currentVersion}</span>
+              </span>
+              {updateStatus.state === 'downloaded' && (
+                <span
+                  title={`Có bản mới v${updateStatus.latestVersion}`}
+                  className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse"
+                />
+              )}
             </div>
           </div>
         </aside>
@@ -1017,6 +1040,70 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         }
                       />
                     </div>
+                  </div>
+                </div>
+
+                {/* Group: Cập nhật ứng dụng */}
+                <div className="space-y-2.5">
+                  <div className="text-[13px] font-bold opacity-90">Cập nhật ứng dụng</div>
+                  <div className="sys-card rounded-2xl px-5 py-4">
+                    <div className="flex items-center justify-between gap-4">
+                      <div className="flex items-start gap-3">
+                        <Download className="mt-0.5 h-4 w-4 text-emerald-300" />
+                        <div>
+                          <div className="text-[14px] font-bold">
+                            GlassWidgets Aura v{updateStatus.currentVersion}
+                          </div>
+                          <div className="sys-muted text-[12px]">
+                            {updateStatus.message ||
+                              'Tự động kiểm tra và tải phiên bản mới từ GitHub Releases.'}
+                          </div>
+                        </div>
+                      </div>
+
+                      {updateStatus.state === 'downloaded' ? (
+                        <button
+                          type="button"
+                          onClick={onInstallUpdate}
+                          style={{ background: 'var(--sys-accent)', color: 'var(--sys-accent-fg)' }}
+                          className="shrink-0 rounded-xl px-4 py-1.5 text-[12.5px] font-bold shadow transition hover:scale-[1.02]"
+                        >
+                          Cập nhật v{updateStatus.latestVersion}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={
+                            updateStatus.state === 'checking' || updateStatus.state === 'downloading'
+                          }
+                          onClick={onCheckUpdates}
+                          className="sys-input flex shrink-0 items-center gap-1.5 rounded-xl px-4 py-1.5 text-[12.5px] font-semibold transition hover:bg-white/15 disabled:opacity-50"
+                        >
+                          <RefreshCw
+                            className={`h-3.5 w-3.5 ${
+                              updateStatus.state === 'checking' ? 'animate-spin' : ''
+                            }`}
+                          />
+                          {updateStatus.state === 'checking'
+                            ? 'Đang kiểm tra...'
+                            : updateStatus.state === 'downloading'
+                            ? `Đang tải ${updateStatus.percent ?? 0}%`
+                            : 'Kiểm tra cập nhật'}
+                        </button>
+                      )}
+                    </div>
+
+                    {updateStatus.state === 'downloading' && (
+                      <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-white/12">
+                        <div
+                          className="h-full rounded-full transition-[width] duration-200"
+                          style={{
+                            width: `${updateStatus.percent ?? 0}%`,
+                            background: 'var(--sys-accent)',
+                          }}
+                        />
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>

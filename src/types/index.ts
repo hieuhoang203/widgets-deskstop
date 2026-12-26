@@ -170,6 +170,22 @@ export interface FileTask {
   bytesTotal?: number;
 }
 
+export interface UpdateStatus {
+  state:
+    | 'idle'
+    | 'checking'
+    | 'available'
+    | 'not-available'
+    | 'downloading'
+    | 'downloaded'
+    | 'error'
+    | 'dev';
+  currentVersion: string;
+  latestVersion?: string;
+  percent?: number;
+  message?: string;
+}
+
 export interface QuickLookData {
   kind: 'image' | 'text' | 'meta';
   name: string;
@@ -251,6 +267,10 @@ export interface ElectronAPI {
   setAutoStart: (enabled: boolean) => Promise<boolean>;
   setSkipLoginDelay: (enabled: boolean) => Promise<boolean>;
   onTrayAction: (cb: (action: { type: string; payload?: string }) => void) => () => void;
+  getUpdateStatus: () => Promise<UpdateStatus>;
+  checkForUpdates: () => Promise<UpdateStatus>;
+  installUpdate: () => Promise<void>;
+  onUpdateStatus: (cb: (status: UpdateStatus) => void) => () => void;
   quitApp: () => Promise<void>;
 }
 

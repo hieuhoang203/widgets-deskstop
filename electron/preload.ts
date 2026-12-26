@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import type { AppConfig, ElectronAPI } from '../src/types';
+import type { AppConfig, ElectronAPI, UpdateStatus } from '../src/types';
 
 const api: ElectronAPI = {
   isElectron: true,
@@ -61,6 +61,14 @@ const api: ElectronAPI = {
       cb(data);
     ipcRenderer.on('tray:action', handler);
     return () => ipcRenderer.removeListener('tray:action', handler);
+  },
+  getUpdateStatus: () => ipcRenderer.invoke('update:status'),
+  checkForUpdates: () => ipcRenderer.invoke('update:check'),
+  installUpdate: () => ipcRenderer.invoke('update:install'),
+  onUpdateStatus: (cb) => {
+    const handler = (_evt: Electron.IpcRendererEvent, status: UpdateStatus) => cb(status);
+    ipcRenderer.on('update:status', handler);
+    return () => ipcRenderer.removeListener('update:status', handler);
   },
   quitApp: () => ipcRenderer.invoke('app:quit'),
 };

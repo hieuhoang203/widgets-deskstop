@@ -8,6 +8,7 @@ import type {
   SnapGuide,
   SystemMetrics,
   SystemThemeInfo,
+  UpdateStatus,
   WidgetKey,
   WidgetPosition,
 } from './types';
@@ -191,6 +192,11 @@ export const App: React.FC = () => {
   const [queueOpen, setQueueOpen] = useState(false);
   const [tasks, setTasks] = useState<FileTask[]>([]);
   const [toast, setToast] = useState<string | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus>({
+    state: 'idle',
+    currentVersion: '2.0.0',
+  });
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
   const [systemTheme, setSystemTheme] = useState<SystemThemeInfo>({
     isDark: true,
     accentHex: '#f4a98e',
@@ -240,8 +246,18 @@ export const App: React.FC = () => {
     });
     api.getDisplays().then(setDisplays);
     api.getSystemTheme().then(setSystemTheme);
+    api.getUpdateStatus().then(setUpdateStatus);
     const offTheme = api.onSystemThemeChanged(setSystemTheme);
-    return () => offTheme();
+    const offUpdate = api.onUpdateStatus((status) => {
+      setUpdateStatus(status);
+      if (status.state === 'downloaded') {
+        setUpdateBannerDismissed(false);
+      }
+    });
+    return () => {
+      offTheme();
+      offUpdate();
+    };
   }, [api]);
 
   const updateConfig = useCallback(
@@ -907,6 +923,34 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {/* Auto-Update Ready Floating Banner */}
+      {updateStatus.state === 'downloaded' && !updateBannerDismissed && !editMode && (
+        <div
+          data-interactive-surface="true"
+          className="liquid-glass-strong fixed top-3 left-1/2 z-[105] flex -translate-x-1/2 items-center gap-3 rounded-full px-4 py-2 text-[12.5px] text-white shadow-2xl ring-1 ring-emerald-300/45"
+        >
+          <span className="h-2 w-2 rounded-full bg-emerald-300 animate-pulse" />
+          <span className="font-medium">
+            Đã tải xong <b>GlassWidgets Aura v{updateStatus.latestVersion}</b>
+          </span>
+          <button
+            type="button"
+            onClick={() => api.installUpdate()}
+            style={{ background: 'var(--glass-accent)' }}
+            className="rounded-full px-3 py-1 text-[11.5px] font-bold text-slate-900 shadow transition hover:scale-105"
+          >
+            Cập nhật ngay
+          </button>
+          <button
+            type="button"
+            onClick={() => setUpdateBannerDismissed(true)}
+            className="rounded-full px-2 py-0.5 text-[11.5px] text-white/65 hover:bg-white/10 hover:text-white"
+          >
+            Để sau
+          </button>
+        </div>
+      )}
+
       {/* Toast Notification */}
       {toast && (
         <div className="liquid-glass-strong fixed top-14 left-1/2 z-[110] -translate-x-1/2 rounded-full px-5 py-2 text-[12.5px] font-semibold text-white shadow-2xl">
@@ -936,6 +980,14 @@ export const App: React.FC = () => {
         config={config}
         displays={displays}
         systemTheme={systemTheme}
+        updateStatus={updateStatus}
+        onCheckUpdates={() => {
+          api.checkForUpdates().then((st) => {
+            setUpdateStatus(st);
+            if (st.message) showToast(st.message);
+          });
+        }}
+        onInstallUpdate={() => api.installUpdate()}
         initialDraft={settingsDraft}
         onSave={(next, centeredKeys) => {
           const updated: AppConfig = {

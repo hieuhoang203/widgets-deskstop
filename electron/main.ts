@@ -11,6 +11,7 @@ import {
   systemPreferences,
   Tray,
 } from 'electron';
+import { autoUpdater } from 'electron-updater';
 import fs from 'fs';
 import fsp from 'fs/promises';
 import os from 'os';
@@ -24,6 +25,7 @@ import type {
   MusicTrack,
   QuickLookData,
   SystemMetrics,
+  UpdateStatus,
 } from '../src/types';
 
 const execFileAsync = promisify(execFile);
@@ -71,7 +73,124 @@ let interactiveCaptureAll = true;
 let interactiveRects: Array<{ x: number; y: number; width: number; height: number }> = [];
 let lastIgnoredMouse: boolean | null = null;
 let hitTestTimer: NodeJS.Timeout | null = null;
+let updateCheckTimer: NodeJS.Timeout | null = null;
 const desktopWatchers: fs.FSWatcher[] = [];
+
+let updateStatus: UpdateStatus = {
+  state: 'idle',
+  currentVersion: app.getVersion(),
+};
+
+function setUpdateStatus(patch: Partial<UpdateStatus>) {
+  updateStatus = {
+    ...updateStatus,
+    ...patch,
+    currentVersion: app.getVersion(),
+  };
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('update:status', updateStatus);
+  }
+  rebuildTrayMenu();
+}
+
+async function triggerUpdateCheck(manual = false): Promise<UpdateStatus> {
+  if (!app.isPackaged) {
+    setUpdateStatus({
+      state: 'dev',
+      message: 'Tự động cập nhật chỉ hoạt động ở bản cài đặt (.exe).',
+    });
+    return updateStatus;
+  }
+  if (updateStatus.state === 'downloading' || updateStatus.state === 'downloaded') {
+    return updateStatus;
+  }
+  try {
+    setUpdateStatus({
+      state: 'checking',
+      message: manual ? 'Đang kiểm tra bản cập nhật mới...' : undefined,
+    });
+    await autoUpdater.checkForUpdates();
+  } catch (err) {
+    setUpdateStatus({
+      state: 'error',
+      message: `Không thể kiểm tra cập nhật: ${err instanceof Error ? err.message : String(err)}`,
+    });
+  }
+  return updateStatus;
+}
+
+function setupAutoUpdater() {
+  if (!app.isPackaged) return;
+
+  autoUpdater.autoDownload = true;
+  autoUpdater.autoInstallOnAppQuit = true;
+
+  autoUpdater.on('checking-for-update', () => {
+    setUpdateStatus({ state: 'checking', message: 'Đang kiểm tra bản cập nhật mới...' });
+  });
+
+  autoUpdater.on('update-available', (info) => {
+    setUpdateStatus({
+      state: 'available',
+      latestVersion: info.version,
+      percent: 0,
+      message: `Đã tìm thấy phiên bản mới v${info.version}, đang tải xuống...`,
+    });
+  });
+
+  autoUpdater.on('update-not-available', () => {
+    setUpdateStatus({
+      state: 'not-available',
+      latestVersion: app.getVersion(),
+      message: 'Bạn đang sử dụng phiên bản mới nhất.',
+    });
+  });
+
+  autoUpdater.on('download-progress', (prog) => {
+    const pct = Math.max(0, Math.min(100, Math.round(prog.percent || 0)));
+    setUpdateStatus({
+      state: 'downloading',
+      percent: pct,
+      message: `Đang tải bản cập nhật v${updateStatus.latestVersion || ''} (${pct}%)...`,
+    });
+  });
+
+  autoUpdater.on('update-downloaded', (info) => {
+    setUpdateStatus({
+      state: 'downloaded',
+      latestVersion: info.version,
+      percent: 100,
+      message: `Đã tải xong v${info.version}. Nhấn để cập nhật và khởi động lại.`,
+    });
+    if (Notification.isSupported()) {
+      const n = new Notification({
+        title: `GlassWidgets Aura v${info.version} sẵn sàng`,
+        body: 'Bản cập nhật đã tải xong. Nhấn vào đây hoặc mở Cài đặt để cập nhật ngay.',
+      });
+      n.on('click', () => {
+        sendTrayAction('open-settings');
+      });
+      n.show();
+    }
+  });
+
+  autoUpdater.on('error', (err) => {
+    setUpdateStatus({
+      state: 'error',
+      message: err?.message || 'Lỗi khi kiểm tra cập nhật.',
+    });
+  });
+
+  // Silent background check 10s after launch, then every 4 hours
+  setTimeout(() => {
+    triggerUpdateCheck(false);
+  }, 10_000);
+
+  if (updateCheckTimer) clearInterval(updateCheckTimer);
+  updateCheckTimer = setInterval(() => {
+    triggerUpdateCheck(false);
+  }, 4 * 60 * 60 * 1000);
+}
 
 function startDesktopWatchers() {
   let debounceTimer: NodeJS.Timeout | null = null;
@@ -599,6 +718,37 @@ function rebuildTrayMenu() {
       checked: autoStart,
       click: () => sendTrayAction('toggle-autostart'),
     },
+    { type: 'separator' },
+    updateStatus.state === 'downloaded'
+      ? {
+          label: `Cập nhật lên v${updateStatus.latestVersion} & Khởi động lại`,
+          click: async () => {
+            if (desktopIconsHiddenByUs) {
+              await setWindowsDesktopIconsVisibility(false);
+            }
+            if (bridgeProc) {
+              try {
+                bridgeProc.kill();
+              } catch {
+                // ignore
+              }
+              bridgeProc = null;
+            }
+            autoUpdater.quitAndInstall(false, true);
+          },
+        }
+      : updateStatus.state === 'downloading'
+      ? {
+          label: `Đang tải cập nhật (${updateStatus.percent ?? 0}%)...`,
+          enabled: false,
+        }
+      : {
+          label: `Kiểm tra cập nhật (v${app.getVersion()})`,
+          click: () => {
+            triggerUpdateCheck(true);
+            sendTrayAction('open-settings');
+          },
+        },
     { type: 'separator' },
     { label: 'Thoát', click: () => app.quit() },
   ]);
@@ -2039,6 +2189,24 @@ async function lookupVerifiedArtwork(
     }
   });
 
+  ipcMain.handle('update:status', () => updateStatus);
+  ipcMain.handle('update:check', () => triggerUpdateCheck(true));
+  ipcMain.handle('update:install', async () => {
+    if (!app.isPackaged || updateStatus.state !== 'downloaded') return;
+    if (desktopIconsHiddenByUs) {
+      await setWindowsDesktopIconsVisibility(false);
+    }
+    if (bridgeProc) {
+      try {
+        bridgeProc.kill();
+      } catch {
+        // ignore
+      }
+      bridgeProc = null;
+    }
+    autoUpdater.quitAndInstall(false, true);
+  });
+
   ipcMain.handle('app:quit', () => {
     app.quit();
   });
@@ -2068,6 +2236,7 @@ if (!gotLock) {
     createWindow();
     startCursorHitTesting();
     startDesktopWatchers();
+    setupAutoUpdater();
 
     const broadcastTheme = () => {
       if (mainWindow && !mainWindow.isDestroyed()) {
@@ -2100,6 +2269,10 @@ if (!gotLock) {
     if (hitTestTimer) {
       clearInterval(hitTestTimer);
       hitTestTimer = null;
+    }
+    if (updateCheckTimer) {
+      clearInterval(updateCheckTimer);
+      updateCheckTimer = null;
     }
     if (bridgeProc) {
       try {

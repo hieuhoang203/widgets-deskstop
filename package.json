@@ -2,14 +2,16 @@
   "name": "glasswidgets-aura",
   "version": "2.0.0",
   "description": "GlassWidgets Aura — Liquid Glass Desktop Widgets, Smart Desktop Explorer & 7-Scene WebGL Living Music",
+  "author": "GlassWidgets Aura",
   "main": "dist-electron/main.cjs",
   "scripts": {
     "dev": "concurrently -k \"vite\" \"wait-on http://localhost:5173 && npm run build:electron && node scripts/run-electron.cjs .\"",
     "dev:web": "vite",
-    "build:electron": "esbuild electron/main.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/main.cjs && esbuild electron/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/preload.cjs && node -e \"const fs=require('fs');['win-bridge.ps1','app-icon.png','app-icon.ico'].forEach(f=>fs.copyFileSync('electron/'+f,'dist-electron/'+f))\"",
+    "build:electron": "esbuild electron/main.ts --bundle --platform=node --format=cjs --external:electron --external:electron-updater --outfile=dist-electron/main.cjs && esbuild electron/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/preload.cjs && node -e \"const fs=require('fs');['win-bridge.ps1','app-icon.png','app-icon.ico'].forEach(f=>fs.copyFileSync('electron/'+f,'dist-electron/'+f))\"",
     "build": "vite build && npm run build:electron",
     "start": "npm run build && node scripts/run-electron.cjs .",
     "dist": "npm run build && electron-builder --win nsis",
+    "dist:publish": "npm run build && electron-builder --win nsis --publish always",
     "typecheck": "tsc --noEmit"
   },
   "build": {
@@ -17,6 +19,12 @@
     "productName": "GlassWidgets Aura",
     "copyright": "Copyright © 2026 GlassWidgets Aura",
     "electronDist": "node_modules/electron/dist",
+    "publish": {
+      "provider": "github",
+      "owner": "hieuhoang203",
+      "repo": "widgets-deskstop",
+      "releaseType": "release"
+    },
     "directories": {
       "output": "release"
     },
@@ -66,6 +74,7 @@
     }
   },
   "dependencies": {
+    "electron-updater": "^6.8.11",
     "lucide-react": "^0.469.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"

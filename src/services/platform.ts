@@ -507,6 +507,26 @@ const webFallbackAPI: ElectronAPI = {
   onTrayAction() {
     return () => {};
   },
+  async getUpdateStatus() {
+    return {
+      state: 'dev',
+      currentVersion: '2.0.0',
+      message: 'Chỉ kiểm tra cập nhật trên bản cài đặt Windows (.exe).',
+    };
+  },
+  async checkForUpdates() {
+    return {
+      state: 'dev',
+      currentVersion: '2.0.0',
+      message: 'Chỉ kiểm tra cập nhật trên bản cài đặt Windows (.exe).',
+    };
+  },
+  async installUpdate() {
+    // no-op in browser preview
+  },
+  onUpdateStatus() {
+    return () => {};
+  },
   async quitApp() {
     window.close();
   },
