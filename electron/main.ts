@@ -1,0 +1,1424 @@
+import {
+  app,
+  BrowserWindow,
+  ipcMain,
+  Menu,
+  nativeImage,
+  nativeTheme,
+  Notification,
+  screen,
+  shell,
+  systemPreferences,
+  Tray,
+} from 'electron';
+import fs from 'fs';
+import fsp from 'fs/promises';
+import os from 'os';
+import path from 'path';
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'child_process';
+import { promisify } from 'util';
+import type {
+  AppConfig,
+  DesktopItem,
+  DisplayInfo,
+  MusicTrack,
+  QuickLookData,
+  SystemMetrics,
+} from '../src/types';
+
+const execFileAsync = promisify(execFile);
+
+const CONFIG_DIR = path.join(app.getPath('appData'), 'GlassWidgetsAura');
+const CONFIG_PATH = path.join(CONFIG_DIR, 'config.json');
+const CONFIG_BAK = path.join(CONFIG_DIR, 'config.json.bak');
+const CONFIG_INVALID = path.join(CONFIG_DIR, 'config.invalid.json');
+const LYRICS_DIR = path.join(CONFIG_DIR, 'lyrics');
+
+const APP_EXTS = new Set(['.lnk', '.exe', '.url', '.appref-ms', '.bat', '.cmd', '.msi']);
+const ARCHIVE_EXTS = new Set(['.zip', '.rar', '.7z', '.tar', '.gz', '.bz2']);
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg']);
+const TEXT_EXTS = new Set([
+  '.txt',
+  '.md',
+  '.json',
+  '.js',
+  '.ts',
+  '.tsx',
+  '.jsx',
+  '.css',
+  '.html',
+  '.xml',
+  '.yaml',
+  '.yml',
+  '.log',
+  '.csv',
+  '.ini',
+  '.env',
+  '.py',
+  '.lrc',
+  '.ps1',
+  '.sh',
+]);
+
+let mainWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let cachedConfig: AppConfig | null = null;
+let desktopIconsHiddenByUs = false;
+const iconCache = new Map<string, string>();
+
+// Main-process cursor hit-testing state (100% reliable on Windows 10/11)
+let interactiveCaptureAll = true;
+let interactiveRects: Array<{ x: number; y: number; width: number; height: number }> = [];
+let lastIgnoredMouse: boolean | null = null;
+let hitTestTimer: NodeJS.Timeout | null = null;
+const desktopWatchers: fs.FSWatcher[] = [];
+
+function startDesktopWatchers() {
+  let debounceTimer: NodeJS.Timeout | null = null;
+  const notifyChange = () => {
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('fs:desktopChanged');
+      }
+    }, 500);
+  };
+
+  const dirs = [app.getPath('desktop')];
+  if (process.platform === 'win32') {
+    const pub = path.join(process.env.PUBLIC || 'C:\\Users\\Public', 'Desktop');
+    if (fs.existsSync(pub)) dirs.push(pub);
+  }
+  for (const dir of dirs) {
+    try {
+      const w = fs.watch(dir, { persistent: false }, notifyChange);
+      desktopWatchers.push(w);
+    } catch {
+      // ignore if directory cannot be watched
+    }
+  }
+}
+
+function startCursorHitTesting() {
+  if (hitTestTimer) clearInterval(hitTestTimer);
+  hitTestTimer = setInterval(() => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+
+    let shouldIgnore = false;
+    if (!interactiveCaptureAll) {
+      const pt = screen.getCursorScreenPoint();
+      const bounds = mainWindow.getBounds();
+      const relX = pt.x - bounds.x;
+      const relY = pt.y - bounds.y;
+      const pad = 8;
+      const insideAny = interactiveRects.some(
+        (r) =>
+          relX >= r.x - pad &&
+          relX <= r.x + r.width + pad &&
+          relY >= r.y - pad &&
+          relY <= r.y + r.height + pad
+      );
+      shouldIgnore = !insideAny;
+    }
+
+    if (shouldIgnore !== lastIgnoredMouse) {
+      lastIgnoredMouse = shouldIgnore;
+      mainWindow.setIgnoreMouseEvents(shouldIgnore, { forward: true });
+    }
+  }, 50);
+}
+
+// Win32 helper: pin overlay window to bottom of desktop Z-order (below normal work apps)
+function sendWindowToDesktopBottom(win: BrowserWindow) {
+  if (process.platform !== 'win32' || win.isDestroyed()) return;
+  try {
+    const hwndBuf = win.getNativeWindowHandle();
+    const hwnd =
+      hwndBuf.length >= 8
+        ? Number(hwndBuf.readBigInt64LE(0))
+        : hwndBuf.readInt32LE(0);
+    const ps = `
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class WinDesktopHelper {
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+}
+"@
+[WinDesktopHelper]::SetWindowPos([IntPtr]${hwnd}, [IntPtr]1, 0, 0, 0, 0, 0x0013) | Out-Null
+`;
+    execFile('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', ps], () => {});
+  } catch {
+    // ignore if unavailable
+  }
+}
+
+// Win32 helper: hide/show original Windows Desktop icons (restored automatically on quit)
+async function setWindowsDesktopIconsVisibility(hide: boolean): Promise<boolean> {
+  if (process.platform !== 'win32') return false;
+  try {
+    const showCmd = hide ? 0 : 5; // SW_HIDE = 0, SW_SHOW = 5
+    const ps = `
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class DesktopIcons {
+  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern IntPtr FindWindow(string cls, string title);
+  [DllImport("user32.dll")] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr childAfter, string cls, string title);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  public static IntPtr GetShellView() {
+    IntPtr progman = FindWindow("Progman", null);
+    IntPtr defView = FindWindowEx(progman, IntPtr.Zero, "SHELLDLL_DefView", null);
+    if (defView != IntPtr.Zero) return defView;
+    IntPtr found = IntPtr.Zero;
+    EnumWindows((w, l) => {
+      IntPtr dv = FindWindowEx(w, IntPtr.Zero, "SHELLDLL_DefView", null);
+      if (dv != IntPtr.Zero) { found = dv; return false; }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
+}
+"@
+$sv = [DesktopIcons]::GetShellView()
+if ($sv -ne [IntPtr]::Zero) { [DesktopIcons]::ShowWindow($sv, ${showCmd}) | Out-Null }
+`;
+    await execFileAsync('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', ps]);
+    desktopIconsHiddenByUs = hide;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// CPU delta tracker & persistent Windows Native Bridge (Audio, Network, Battery, SMTC)
+let prevCpuInfo = os.cpus();
+
+interface WinBridgePollResult {
+  volume: number;
+  muted: boolean;
+  audioDevice: string;
+  netDownKbps: number;
+  netUpKbps: number;
+  batteryPercent: number | null;
+  batteryCharging: boolean;
+  media?: {
+    hasMedia: boolean;
+    title?: string;
+    artist?: string;
+    album?: string;
+    source?: string;
+    isPlaying?: boolean;
+    durationSec?: number;
+    positionSec?: number;
+    coverUrl?: string;
+  };
+}
+
+let bridgeProc: ChildProcessWithoutNullStreams | null = null;
+let bridgeReady = false;
+let bridgeReqId = 1;
+let bridgeStdoutBuf = '';
+const bridgePending = new Map<number, { resolve: (v: unknown) => void; timer: NodeJS.Timeout }>();
+let lastBridgeData: WinBridgePollResult = {
+  volume: 50,
+  muted: false,
+  audioDevice: 'Đang kết nối thiết bị âm thanh...',
+  netDownKbps: 0,
+  netUpKbps: 0,
+  batteryPercent: null,
+  batteryCharging: false,
+  media: { hasMedia: false },
+};
+
+function startWinBridge() {
+  if (process.platform !== 'win32' || bridgeProc) return;
+  const scriptPath = fs.existsSync(path.join(__dirname, 'win-bridge.ps1'))
+    ? path.join(__dirname, 'win-bridge.ps1')
+    : path.join(process.cwd(), 'electron', 'win-bridge.ps1');
+  if (!fs.existsSync(scriptPath)) return;
+
+  bridgeProc = spawn(
+    'powershell.exe',
+    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath],
+    { windowsHide: true }
+  );
+
+  bridgeProc.stdout.on('data', (chunk: Buffer) => {
+    bridgeStdoutBuf += chunk.toString('utf8');
+    const lines = bridgeStdoutBuf.split(/\r?\n/);
+    bridgeStdoutBuf = lines.pop() || '';
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const msg = JSON.parse(trimmed);
+        if (msg.ready) {
+          bridgeReady = true;
+          continue;
+        }
+        if (typeof msg.id === 'number') {
+          const entry = bridgePending.get(msg.id);
+          if (entry) {
+            clearTimeout(entry.timer);
+            bridgePending.delete(msg.id);
+            entry.resolve(msg.result ?? null);
+          }
+        }
+      } catch {
+        // ignore non-JSON noise
+      }
+    }
+  });
+
+  bridgeProc.on('exit', () => {
+    bridgeProc = null;
+    bridgeReady = false;
+  });
+}
+
+function callWinBridge<T>(payload: Record<string, unknown>, timeoutMs = 2500): Promise<T | null> {
+  if (!bridgeProc || !bridgeReady) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const id = bridgeReqId++;
+    const timer = setTimeout(() => {
+      bridgePending.delete(id);
+      resolve(null);
+    }, timeoutMs);
+    bridgePending.set(id, { resolve: resolve as (v: unknown) => void, timer });
+    try {
+      bridgeProc?.stdin.write(`${JSON.stringify({ id, ...payload })}\n`);
+    } catch {
+      clearTimeout(timer);
+      bridgePending.delete(id);
+      resolve(null);
+    }
+  });
+}
+
+function formatSourceApp(raw?: string): string {
+  if (!raw) return 'Windows Media';
+  const lower = raw.toLowerCase();
+  if (lower.includes('spotify')) return 'Spotify';
+  if (lower.includes('chrome')) return 'Google Chrome';
+  if (lower.includes('msedge') || lower.includes('edge')) return 'Microsoft Edge';
+  if (lower.includes('firefox')) return 'Firefox';
+  if (lower.includes('vlc')) return 'VLC Media Player';
+  if (lower.includes('zune') || lower.includes('mediaplayer')) return 'Media Player';
+  return raw.split('!').pop()?.replace(/\.exe$/i, '') || 'Windows Media';
+}
+
+function getDefaultConfig(): AppConfig {
+  return {
+    widgets: {
+      calendarFocus: true,
+      music: true,
+      system: true,
+      desktop: true,
+    },
+    positions: {
+      calendarFocus: { x: 28, y: 28, width: 312 },
+      music: { x: -4, y: -3, width: 420, height: 152 }, // -4 = centered bottom pair (left item)
+      system: { x: -2, y: 28, width: 306 }, // -2 = right-aligned
+      desktop: { x: -5, y: -3, width: -1, height: 152 }, // -5 = centered bottom pair (right item, 16px gap)
+    },
+    locked: false,
+    snapToGrid: true,
+    activePresetId: 'balanced',
+    presets: [],
+    appearance: {
+      glassTheme: 'ocean',
+      widgetScale: 'normal',
+      desktopCols: 9,
+      desktopRows: 3,
+      autoGrid: true,
+      showExtensions: false,
+      showHidden: false,
+      showSystem: false,
+      wallpaperMode: 'transparent', // Default to real user desktop overlay in Electron
+      blurIntensity: 22,
+    },
+    general: {
+      autoStart: false,
+      skipLoginDelay: false,
+      ecoMode: false,
+      onlineLyrics: true,
+      onboardingDone: false,
+      hideDesktopIcons: false,
+      pinToDesktopLayer: true,
+      hiddenItemPaths: [],
+      pinnedFolders: [],
+      desktopViewMode: 'grid',
+      desktopSort: 'name',
+      sortAsc: true,
+      dateFilter: 'all',
+    },
+    focus: {
+      mode: 'work',
+      durations: { work: 25, short: 5, long: 15 },
+      running: false,
+      remainingSec: 25 * 60,
+      lastUpdatedAt: Date.now(),
+    },
+    livingMusic: {
+      scene: 7, // Aurora by default
+      autoByTrack: false,
+      slideshowSec: 0,
+      quality: 'auto',
+      reactivity: 'medium',
+      lyricsOffsetMs: 0,
+      showLyrics: true,
+    },
+    displayAssignments: {
+      all: 'primary',
+      calendarFocus: 'primary',
+      music: 'primary',
+      system: 'primary',
+      desktop: 'primary',
+    },
+  };
+}
+
+function deepMergeConfig(base: AppConfig, incoming: Partial<AppConfig>): AppConfig {
+  return {
+    ...base,
+    ...incoming,
+    widgets: { ...base.widgets, ...(incoming.widgets || {}) },
+    positions: { ...base.positions, ...(incoming.positions || {}) },
+    appearance: { ...base.appearance, ...(incoming.appearance || {}) },
+    general: { ...base.general, ...(incoming.general || {}) },
+    focus: {
+      ...base.focus,
+      ...(incoming.focus || {}),
+      durations: { ...base.focus.durations, ...(incoming.focus?.durations || {}) },
+    },
+    livingMusic: { ...base.livingMusic, ...(incoming.livingMusic || {}) },
+    displayAssignments: { ...base.displayAssignments, ...(incoming.displayAssignments || {}) },
+  };
+}
+
+async function loadConfig(): Promise<AppConfig> {
+  if (cachedConfig) return cachedConfig;
+  const def = getDefaultConfig();
+  await fsp.mkdir(CONFIG_DIR, { recursive: true });
+
+  const tryRead = async (p: string): Promise<AppConfig | null> => {
+    try {
+      const raw = await fsp.readFile(p, 'utf8');
+      const parsed = JSON.parse(raw);
+      return deepMergeConfig(def, parsed);
+    } catch {
+      return null;
+    }
+  };
+
+  if (fs.existsSync(CONFIG_PATH)) {
+    const primary = await tryRead(CONFIG_PATH);
+    if (primary) {
+      cachedConfig = primary;
+      return primary;
+    }
+    // Backup corrupted config
+    try {
+      await fsp.copyFile(CONFIG_PATH, CONFIG_INVALID);
+    } catch {
+      // ignore
+    }
+    const backup = await tryRead(CONFIG_BAK);
+    if (backup) {
+      cachedConfig = backup;
+      return backup;
+    }
+  }
+  cachedConfig = def;
+  return def;
+}
+
+async function saveConfig(cfg: AppConfig): Promise<boolean> {
+  try {
+    await fsp.mkdir(CONFIG_DIR, { recursive: true });
+    if (fs.existsSync(CONFIG_PATH)) {
+      try {
+        await fsp.copyFile(CONFIG_PATH, CONFIG_BAK);
+      } catch {
+        // ignore
+      }
+    }
+    const tmp = `${CONFIG_PATH}.tmp`;
+    await fsp.writeFile(tmp, JSON.stringify(cfg, null, 2), 'utf8');
+    await fsp.rename(tmp, CONFIG_PATH);
+    cachedConfig = cfg;
+    rebuildTrayMenu();
+    return true;
+  } catch (err) {
+    console.error('Failed to save config:', err);
+    return false;
+  }
+}
+
+function getCpuPercent(): { percent: number; model: string; cores: number; speedGhz: number } {
+  const curr = os.cpus();
+  let idleDiff = 0;
+  let totalDiff = 0;
+
+  for (let i = 0; i < curr.length; i++) {
+    const c = curr[i].times;
+    const p = prevCpuInfo[i]?.times || c;
+    const idle = c.idle - p.idle;
+    const total =
+      c.user - p.user + (c.nice - p.nice) + (c.sys - p.sys) + (c.irq - p.irq) + idle;
+    idleDiff += idle;
+    totalDiff += total;
+  }
+  prevCpuInfo = curr;
+
+  const percent = totalDiff > 0 ? Math.max(0, Math.min(100, Math.round((1 - idleDiff / totalDiff) * 100))) : 4;
+  const first = curr[0];
+  return {
+    percent,
+    model: first?.model || 'Desktop CPU',
+    cores: curr.length,
+    speedGhz: Number(((first?.speed || 3200) / 1000).toFixed(1)),
+  };
+}
+
+function getAppIconPath(): string {
+  const candidates = [
+    path.join(__dirname, 'app-icon.png'),
+    path.join(process.cwd(), 'electron', 'app-icon.png'),
+    path.join(process.cwd(), 'public', 'app-icon.png'),
+  ];
+  return candidates.find((p) => fs.existsSync(p)) || '';
+}
+
+function createTrayIcon(): Electron.NativeImage {
+  const iconPath = getAppIconPath();
+  if (iconPath) {
+    const img = nativeImage.createFromPath(iconPath);
+    if (!img.isEmpty()) {
+      return img.resize({ width: 32, height: 32, quality: 'best' });
+    }
+  }
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+    <rect x="3" y="3" width="26" height="26" rx="8" fill="#232250"/>
+  </svg>`;
+  return nativeImage.createFromDataURL(`data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`);
+}
+
+function sendTrayAction(type: string, payload?: string) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.show();
+    mainWindow.focus();
+    mainWindow.webContents.send('tray:action', { type, payload });
+  }
+}
+
+function rebuildTrayMenu() {
+  if (!tray) return;
+  const locked = cachedConfig?.locked ?? false;
+  const autoStart = cachedConfig?.general.autoStart ?? false;
+  const hideIcons = cachedConfig?.general.hideDesktopIcons ?? false;
+
+  const menu = Menu.buildFromTemplate([
+    { label: 'Chỉnh bố cục màn hình (Ctrl+E)', click: () => sendTrayAction('toggle-layout-edit') },
+    { label: 'Mở Living Music', click: () => sendTrayAction('open-living-music') },
+    { label: 'Cài đặt GlassWidgets', click: () => sendTrayAction('open-settings') },
+    { type: 'separator' },
+    {
+      label: 'Khóa vị trí',
+      type: 'checkbox',
+      checked: locked,
+      click: () => sendTrayAction('toggle-lock'),
+    },
+    {
+      label: 'Ẩn icon gốc Windows',
+      type: 'checkbox',
+      checked: hideIcons,
+      click: () => sendTrayAction('toggle-hide-icons'),
+    },
+    {
+      label: 'Căn giữa ngang',
+      submenu: [
+        { label: 'Widget Nhạc', click: () => sendTrayAction('center-horizontal', 'music') },
+        { label: 'Widget Desktop', click: () => sendTrayAction('center-horizontal', 'desktop') },
+        { label: 'Đồng hồ & Lịch', click: () => sendTrayAction('center-horizontal', 'calendarFocus') },
+        { label: 'Widget Hệ thống', click: () => sendTrayAction('center-horizontal', 'system') },
+      ],
+    },
+    {
+      label: 'Khởi động cùng Windows',
+      type: 'checkbox',
+      checked: autoStart,
+      click: () => sendTrayAction('toggle-autostart'),
+    },
+    { type: 'separator' },
+    { label: 'Thoát', click: () => app.quit() },
+  ]);
+
+  tray.setContextMenu(menu);
+}
+
+function createWindow() {
+  const primaryDisplay = screen.getPrimaryDisplay();
+  const { width, height } = primaryDisplay.workAreaSize;
+
+  mainWindow = new BrowserWindow({
+    width,
+    height,
+    x: primaryDisplay.workArea.x,
+    y: primaryDisplay.workArea.y,
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    hasShadow: false,
+    resizable: false,
+    maximizable: false,
+    fullscreenable: true,
+    skipTaskbar: cachedConfig?.general.pinToDesktopLayer ?? true,
+    icon: getAppIconPath() || undefined,
+    title: 'GlassWidgets Aura',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+
+  if (cachedConfig?.general.pinToDesktopLayer) {
+    sendWindowToDesktopBottom(mainWindow);
+  }
+
+  const devUrl = process.env.VITE_DEV_SERVER_URL || 'http://localhost:5173';
+  if (!app.isPackaged && process.env.NODE_ENV !== 'production') {
+    mainWindow.loadURL(devUrl).catch(() => {
+      mainWindow?.loadFile(path.join(__dirname, '../dist/index.html'));
+    });
+  } else {
+    mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
+  }
+
+  if (process.argv.includes('--settings')) {
+    mainWindow.webContents.once('did-finish-load', () => {
+      sendTrayAction('open-settings');
+    });
+  }
+}
+
+async function getUniquePath(destDir: string, fileName: string): Promise<string> {
+  const parsed = path.parse(fileName);
+  let candidate = path.join(destDir, fileName);
+  let idx = 2;
+  while (fs.existsSync(candidate)) {
+    candidate = path.join(destDir, `${parsed.name} (${idx})${parsed.ext}`);
+    idx++;
+  }
+  return candidate;
+}
+
+function isNativeImageVisible(img: Electron.NativeImage): boolean {
+  if (!img || img.isEmpty()) return false;
+  const size = img.getSize();
+  if (size.width <= 0 || size.height <= 0) return false;
+  const buf = img.toBitmap();
+  // Check BGRA buffer for any non-transparent pixel (alpha at index 3, 7, 11, ...)
+  for (let i = 3; i < buf.length; i += 16) {
+    if (buf[i] > 24) return true;
+  }
+  return false;
+}
+
+async function resolveRealFileIcon(fullPath: string, isDir: boolean): Promise<string | undefined> {
+  const cached = iconCache.get(fullPath);
+  if (cached !== undefined) return cached || undefined;
+
+  const candidates: string[] = [];
+  if (!isDir && fullPath.toLowerCase().endsWith('.lnk') && process.platform === 'win32') {
+    try {
+      const link = shell.readShortcutLink(fullPath);
+      if (link.icon && fs.existsSync(link.icon)) candidates.push(link.icon);
+      if (link.target && fs.existsSync(link.target)) candidates.push(link.target);
+    } catch {
+      // ignore shortcut parse errors
+    }
+  }
+  candidates.push(fullPath);
+
+  // 1. Try Electron app.getFileIcon on resolved target & original path, verifying non-transparent pixels
+  for (const target of candidates) {
+    try {
+      const img = await app.getFileIcon(target, { size: 'large' });
+      if (isNativeImageVisible(img)) {
+        const url = img.toDataURL();
+        if (iconCache.size > 500) iconCache.clear();
+        iconCache.set(fullPath, url);
+        return url;
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+
+  // 2. Fallback: extract real Windows Shell icon via System.Drawing.Icon.ExtractAssociatedIcon
+  if (!isDir && process.platform === 'win32') {
+    for (const target of candidates) {
+      const res = await callWinBridge<{ dataUrl?: string }>({ cmd: 'icon', path: target }, 1500);
+      if (res?.dataUrl && res.dataUrl.length > 120) {
+        if (iconCache.size > 500) iconCache.clear();
+        iconCache.set(fullPath, res.dataUrl);
+        return res.dataUrl;
+      }
+    }
+  }
+
+  iconCache.set(fullPath, '');
+  return undefined;
+}
+
+async function listDrivesWindows(): Promise<DesktopItem[]> {
+  const drives: DesktopItem[] = [];
+  for (let code = 65; code <= 90; code++) {
+    const letter = String.fromCharCode(code);
+    const drivePath = `${letter}:\\`;
+    try {
+      if (fs.existsSync(drivePath)) {
+        drives.push({
+          id: drivePath,
+          name: `Local Disk (${letter}:)`,
+          displayName: `Ổ đĩa (${letter}:)`,
+          ext: '',
+          path: drivePath,
+          isDir: true,
+          isApp: false,
+          isArchive: false,
+          isHidden: false,
+          size: 0,
+          mtimeMs: Date.now(),
+        });
+      }
+    } catch {
+      // ignore inaccessible drives
+    }
+  }
+  return drives;
+}
+
+function getCurrentSystemTheme() {
+  const isDark = nativeTheme.shouldUseDarkColors;
+  let accentHex = '#f4a98e';
+  try {
+    const raw = systemPreferences.getAccentColor?.();
+    if (raw && raw.length >= 6) {
+      accentHex = `#${raw.slice(0, 6)}`;
+    }
+  } catch {
+    // fallback
+  }
+  return { isDark, accentHex };
+}
+
+function registerIpcHandlers() {
+  ipcMain.handle('config:get', () => loadConfig());
+  ipcMain.handle('config:save', (_e, cfg: AppConfig) => saveConfig(cfg));
+  ipcMain.handle('system:theme', () => getCurrentSystemTheme());
+
+  ipcMain.handle('displays:list', (): DisplayInfo[] => {
+    const primaryId = screen.getPrimaryDisplay().id;
+    return screen.getAllDisplays().map((d, i) => ({
+      id: String(d.id),
+      index: i + 1,
+      label: d.label || `Màn hình ${i + 1}`,
+      width: d.bounds.width,
+      height: d.bounds.height,
+      scaleFactor: d.scaleFactor,
+      refreshRate: d.displayFrequency || 60,
+      primary: d.id === primaryId,
+    }));
+  });
+
+  ipcMain.handle(
+    'win:updateInteractiveRects',
+    (
+      _e,
+      payload: {
+        captureAll: boolean;
+        rects: Array<{ x: number; y: number; width: number; height: number }>;
+      }
+    ) => {
+      interactiveCaptureAll = Boolean(payload?.captureAll);
+      interactiveRects = Array.isArray(payload?.rects) ? payload.rects : [];
+      if (interactiveCaptureAll && mainWindow && !mainWindow.isDestroyed()) {
+        lastIgnoredMouse = false;
+        mainWindow.setIgnoreMouseEvents(false);
+      }
+    }
+  );
+
+  ipcMain.handle('win:setDesktopLayerMode', (_e, pinned: boolean) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return false;
+    mainWindow.setSkipTaskbar(pinned);
+    if (pinned) {
+      sendWindowToDesktopBottom(mainWindow);
+    }
+    return true;
+  });
+
+  ipcMain.handle('win:setHideDesktopIcons', async (_e, hide: boolean) => {
+    return setWindowsDesktopIconsVisibility(hide);
+  });
+
+  ipcMain.handle('win:moveToDisplay', (_e, displayId: string) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return false;
+    const all = screen.getAllDisplays();
+    const target =
+      displayId === 'primary' || displayId === 'all'
+        ? screen.getPrimaryDisplay()
+        : all.find((d) => String(d.id) === displayId) || screen.getPrimaryDisplay();
+    mainWindow.setBounds(target.workArea);
+    return true;
+  });
+
+  ipcMain.handle('system:metrics', async (): Promise<SystemMetrics> => {
+    const cpu = getCpuPercent();
+    const totalMem = os.totalmem();
+    const freeMem = os.freemem();
+    const usedMem = totalMem - freeMem;
+
+    const polled = await callWinBridge<WinBridgePollResult>({ cmd: 'poll' });
+    if (polled) {
+      lastBridgeData = polled;
+    }
+
+    return {
+      cpuPercent: cpu.percent,
+      cpuModel: cpu.model,
+      cpuCores: cpu.cores,
+      cpuSpeedGhz: cpu.speedGhz,
+      ramUsedGb: Number((usedMem / 1024 ** 3).toFixed(1)),
+      ramTotalGb: Number((totalMem / 1024 ** 3).toFixed(1)),
+      ramPercent: Math.round((usedMem / totalMem) * 100),
+      netDownKbps: lastBridgeData.netDownKbps ?? 0,
+      netUpKbps: lastBridgeData.netUpKbps ?? 0,
+      uptimeSec: Math.floor(os.uptime()),
+      volume: lastBridgeData.volume ?? 50,
+      muted: lastBridgeData.muted ?? false,
+      audioDevice: lastBridgeData.audioDevice || 'Default Audio Output',
+      batteryPercent: lastBridgeData.batteryPercent ?? null,
+      batteryCharging: lastBridgeData.batteryCharging ?? false,
+    };
+  });
+
+const coverFallbackCache = new Map<string, string>();
+const coverFetching = new Set<string>();
+
+async function lookupFallbackCover(key: string, title: string, artist: string) {
+  if (coverFallbackCache.has(key) || coverFetching.has(key)) return;
+  coverFetching.add(key);
+  try {
+    const cleanTitle = title.replace(/\s*[-|]\s*YouTube.*$/i, '').trim();
+    const term = encodeURIComponent(`${cleanTitle} ${artist || ''}`.trim());
+    const res = await fetch(`https://itunes.apple.com/search?term=${term}&entity=song&limit=1`);
+    if (res.ok) {
+      const json = (await res.json()) as { results?: Array<{ artworkUrl100?: string }> };
+      const art = json.results?.[0]?.artworkUrl100?.replace('100x100bb', '300x300bb');
+      if (art) {
+        coverFallbackCache.set(key, art);
+        return;
+      }
+    }
+    coverFallbackCache.set(key, '');
+  } catch {
+    coverFallbackCache.set(key, '');
+  } finally {
+    coverFetching.delete(key);
+  }
+}
+
+  ipcMain.handle('media:state', (): MusicTrack | null => {
+    const m = lastBridgeData.media;
+    if (!m || !m.hasMedia || !m.title) return null;
+    const trackKey = `${m.title}|${m.artist || ''}`;
+    let coverUrl = m.coverUrl || undefined;
+    if (!coverUrl) {
+      const cached = coverFallbackCache.get(trackKey);
+      if (cached) {
+        coverUrl = cached;
+      } else {
+        lookupFallbackCover(trackKey, m.title, m.artist || '');
+      }
+    }
+    return {
+      id: `${m.title}-${m.artist || ''}`,
+      hasMedia: true,
+      title: m.title,
+      artist: m.artist || 'Không rõ nghệ sĩ',
+      album: m.album || '',
+      durationSec: m.durationSec || 0,
+      positionSec: m.positionSec || 0,
+      isPlaying: Boolean(m.isPlaying),
+      coverGradient: 'linear-gradient(135deg, #38f9d7 0%, #4facfe 48%, #a855f7 100%)',
+      coverUrl,
+      source: formatSourceApp(m.source),
+    };
+  });
+
+  ipcMain.handle(
+    'media:control',
+    async (_e, action: 'toggle' | 'next' | 'prev' | 'seek', value?: number) => {
+      const res = await callWinBridge<{ ok: boolean }>({ cmd: 'media', action, value });
+      return Boolean(res?.ok);
+    }
+  );
+
+  ipcMain.handle('system:setVolume', async (_e, vol: number) => {
+    const clamped = Math.max(0, Math.min(100, Math.round(vol)));
+    const res = await callWinBridge<{ volume: number; muted: boolean }>({
+      cmd: 'setVolume',
+      value: clamped,
+    });
+    if (res) {
+      lastBridgeData.volume = res.volume;
+      lastBridgeData.muted = res.muted;
+      return res;
+    }
+    return { volume: clamped, muted: false };
+  });
+
+  ipcMain.handle('system:toggleMute', async () => {
+    const res = await callWinBridge<{ volume: number; muted: boolean }>({ cmd: 'toggleMute' });
+    if (res) {
+      lastBridgeData.volume = res.volume;
+      lastBridgeData.muted = res.muted;
+      return res;
+    }
+    return { volume: lastBridgeData.volume, muted: !lastBridgeData.muted };
+  });
+
+  ipcMain.handle('fs:specialPaths', () => ({
+    desktop: app.getPath('desktop'),
+    home: app.getPath('home'),
+    downloads: app.getPath('downloads'),
+    documents: app.getPath('documents'),
+    pictures: app.getPath('pictures'),
+  }));
+
+  ipcMain.handle(
+    'fs:listDir',
+    async (_e, dirPath: string, opts?: { showHidden?: boolean; showExtensions?: boolean }) => {
+      try {
+        if (dirPath === 'THIS_PC') {
+          const items = await listDrivesWindows();
+          return { path: 'THIS_PC', items };
+        }
+        const userDesktop = app.getPath('desktop');
+        const target = dirPath || userDesktop;
+        const isMainDesktop =
+          target.replace(/[\\/]+$/, '').toLowerCase() ===
+          userDesktop.replace(/[\\/]+$/, '').toLowerCase();
+
+        // On Windows, real Desktop merges User Desktop + Public Desktop (where Chrome, Edge, VLC, etc. live)
+        const dirsToRead: string[] = [target];
+        if (isMainDesktop && process.platform === 'win32') {
+          const publicDesktop = path.join(process.env.PUBLIC || 'C:\\Users\\Public', 'Desktop');
+          if (
+            publicDesktop.toLowerCase() !== target.toLowerCase() &&
+            fs.existsSync(publicDesktop)
+          ) {
+            dirsToRead.push(publicDesktop);
+          }
+        }
+
+        const items: DesktopItem[] = [];
+        const seenNames = new Set<string>();
+
+        for (const dir of dirsToRead) {
+          let entries: fs.Dirent[] = [];
+          try {
+            entries = await fsp.readdir(dir, { withFileTypes: true });
+          } catch {
+            continue;
+          }
+
+          for (const entry of entries) {
+            const name = entry.name;
+            const lowerName = name.toLowerCase();
+            if (
+              !opts?.showHidden &&
+              (name.startsWith('.') || lowerName === 'desktop.ini' || lowerName === 'thumbs.db')
+            ) {
+              continue;
+            }
+            if (seenNames.has(lowerName)) continue;
+            seenNames.add(lowerName);
+
+            const fullPath = path.join(dir, name);
+            let size = 0;
+            let mtimeMs = Date.now();
+            let isDir = entry.isDirectory();
+
+            try {
+              const stat = await fsp.stat(fullPath);
+              size = stat.size;
+              mtimeMs = stat.mtimeMs;
+              isDir = stat.isDirectory();
+            } catch {
+              continue;
+            }
+
+            const ext = isDir ? '' : path.extname(name).toLowerCase();
+            const isApp = !isDir && APP_EXTS.has(ext);
+            const isArchive = !isDir && ARCHIVE_EXTS.has(ext);
+            const displayName =
+              isDir || opts?.showExtensions || !ext ? name : name.slice(0, -ext.length);
+
+            const iconDataUrl = await resolveRealFileIcon(fullPath, isDir);
+
+            items.push({
+              id: fullPath,
+              name,
+              displayName,
+              ext,
+              path: fullPath,
+              isDir,
+              isApp,
+              isArchive,
+              isHidden: name.startsWith('.'),
+              size,
+              mtimeMs,
+              iconDataUrl,
+            });
+          }
+        }
+
+        return { path: target, items };
+      } catch (err) {
+        return { path: dirPath, items: [], error: String(err) };
+      }
+    }
+  );
+
+  ipcMain.handle(
+    'fs:searchRecursive',
+    async (_e, dirPath: string, query: string, maxResults = 300) => {
+      const results: DesktopItem[] = [];
+      const queue: string[] = [dirPath];
+      let visited = 0;
+      const maxVisited = 6000;
+      const needle = query
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase();
+
+      while (queue.length > 0 && results.length < maxResults && visited < maxVisited) {
+        const current = queue.shift()!;
+        let entries: fs.Dirent[];
+        try {
+          entries = await fsp.readdir(current, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const entry of entries) {
+          visited++;
+          if (visited >= maxVisited || results.length >= maxResults) break;
+          if (entry.isSymbolicLink()) continue; // skip junctions/symlinks safely
+          const fullPath = path.join(current, entry.name);
+          if (entry.isDirectory()) {
+            queue.push(fullPath);
+          }
+          const normalized = entry.name
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .toLowerCase();
+          if (!needle || normalized.includes(needle)) {
+            try {
+              const st = await fsp.stat(fullPath);
+              const isDir = st.isDirectory();
+              const ext = isDir ? '' : path.extname(entry.name).toLowerCase();
+              results.push({
+                id: fullPath,
+                name: entry.name,
+                displayName: entry.name,
+                ext,
+                path: fullPath,
+                isDir,
+                isApp: !isDir && APP_EXTS.has(ext),
+                isArchive: !isDir && ARCHIVE_EXTS.has(ext),
+                isHidden: entry.name.startsWith('.'),
+                size: st.size,
+                mtimeMs: st.mtimeMs,
+              });
+            } catch {
+              // skip
+            }
+          }
+        }
+      }
+      return results;
+    }
+  );
+
+  ipcMain.handle('fs:openItem', async (_e, itemPath: string) => {
+    const err = await shell.openPath(itemPath);
+    return !err;
+  });
+
+  ipcMain.handle(
+    'fs:openSpecial',
+    async (
+      _e,
+      target: 'thispc' | 'downloads' | 'documents' | 'pictures' | 'recyclebin' | 'desktop'
+    ) => {
+      try {
+        if (process.platform === 'win32') {
+          if (target === 'thispc') {
+            execFile('explorer.exe', ['shell:MyComputerFolder']);
+            return true;
+          }
+          if (target === 'recyclebin') {
+            execFile('explorer.exe', ['shell:RecycleBinFolder']);
+            return true;
+          }
+        }
+        const map: Record<string, string> = {
+          desktop: app.getPath('desktop'),
+          downloads: app.getPath('downloads'),
+          documents: app.getPath('documents'),
+          pictures: app.getPath('pictures'),
+        };
+        const p = map[target] || app.getPath('home');
+        const err = await shell.openPath(p);
+        return !err;
+      } catch {
+        return false;
+      }
+    }
+  );
+
+  ipcMain.handle('fs:showInExplorer', async (_e, itemPath: string) => {
+    shell.showItemInFolder(itemPath);
+    return true;
+  });
+
+  ipcMain.handle('fs:trashItems', async (_e, paths: string[]) => {
+    const errors: string[] = [];
+    for (const p of paths) {
+      try {
+        await shell.trashItem(p);
+      } catch (err) {
+        errors.push(`${path.basename(p)}: ${String(err)}`);
+      }
+    }
+    return { ok: errors.length === 0, errors };
+  });
+
+  ipcMain.handle('fs:deletePermanent', async (_e, paths: string[]) => {
+    const errors: string[] = [];
+    for (const p of paths) {
+      try {
+        await fsp.rm(p, { recursive: true, force: true });
+      } catch (err) {
+        errors.push(`${path.basename(p)}: ${String(err)}`);
+      }
+    }
+    return { ok: errors.length === 0, errors };
+  });
+
+  ipcMain.handle('fs:createFolder', async (_e, parentDir: string, name = 'Thư mục mới') => {
+    try {
+      const target = await getUniquePath(parentDir, name);
+      await fsp.mkdir(target, { recursive: false });
+      return { ok: true, path: target };
+    } catch (err) {
+      return { ok: false, error: String(err) };
+    }
+  });
+
+  ipcMain.handle('fs:createTextFile', async (_e, parentDir: string, name = 'Tài liệu mới.txt') => {
+    try {
+      const target = await getUniquePath(parentDir, name);
+      await fsp.writeFile(target, '', 'utf8');
+      return { ok: true, path: target };
+    } catch (err) {
+      return { ok: false, error: String(err) };
+    }
+  });
+
+  ipcMain.handle('fs:renameItem', async (_e, oldPath: string, newName: string) => {
+    try {
+      const parent = path.dirname(oldPath);
+      const newPath = path.join(parent, newName);
+      if (oldPath !== newPath && fs.existsSync(newPath)) {
+        return { ok: false, error: 'Tên đích đã tồn tại' };
+      }
+      await fsp.rename(oldPath, newPath);
+      return { ok: true, newPath };
+    } catch (err) {
+      return { ok: false, error: String(err) };
+    }
+  });
+
+  ipcMain.handle(
+    'fs:batchRename',
+    async (_e, pairs: Array<{ oldPath: string; newName: string }>) => {
+      const renamed: Array<{ oldPath: string; newPath: string }> = [];
+      const errors: string[] = [];
+      for (const pair of pairs) {
+        try {
+          const parent = path.dirname(pair.oldPath);
+          const newPath = path.join(parent, pair.newName);
+          if (pair.oldPath === newPath) continue;
+          if (fs.existsSync(newPath)) {
+            errors.push(`Trùng tên: ${pair.newName}`);
+            continue;
+          }
+          await fsp.rename(pair.oldPath, newPath);
+          renamed.push({ oldPath: pair.oldPath, newPath });
+        } catch (err) {
+          errors.push(`${path.basename(pair.oldPath)}: ${String(err)}`);
+        }
+      }
+      return { ok: errors.length === 0, renamed, errors };
+    }
+  );
+
+  ipcMain.handle('fs:duplicateItems', async (_e, paths: string[]) => {
+    const created: string[] = [];
+    const errors: string[] = [];
+    for (const p of paths) {
+      try {
+        const parent = path.dirname(p);
+        const target = await getUniquePath(parent, path.basename(p));
+        await fsp.cp(p, target, { recursive: true, errorOnExist: true });
+        created.push(target);
+      } catch (err) {
+        errors.push(`${path.basename(p)}: ${String(err)}`);
+      }
+    }
+    return { ok: errors.length === 0, created, errors };
+  });
+
+  ipcMain.handle(
+    'fs:copyOrMove',
+    async (_e, sources: string[], destDir: string, mode: 'copy' | 'move') => {
+      const copied: string[] = [];
+      const errors: string[] = [];
+      for (const src of sources) {
+        try {
+          const target = await getUniquePath(destDir, path.basename(src));
+          const sameDrive =
+            path.parse(src).root.toLowerCase() === path.parse(destDir).root.toLowerCase();
+          if (mode === 'move' && sameDrive) {
+            await fsp.rename(src, target);
+          } else {
+            // Safe copy: across drives, keep original intact as per GlassWidgets safety guide
+            await fsp.cp(src, target, { recursive: true, errorOnExist: true });
+          }
+          copied.push(target);
+        } catch (err) {
+          errors.push(`${path.basename(src)}: ${String(err)}`);
+        }
+      }
+      return { ok: errors.length === 0, copied, errors };
+    }
+  );
+
+  ipcMain.handle('fs:zipItems', async (_e, paths: string[], destDir: string) => {
+    try {
+      const baseName = paths.length === 1 ? path.parse(paths[0]).name : 'Archive';
+      const zipPath = await getUniquePath(destDir, `${baseName}.zip`);
+      const quoted = paths.map((p) => `'${p.replace(/'/g, "''")}'`).join(',');
+      const cmd = `Compress-Archive -Path ${quoted} -DestinationPath '${zipPath.replace(/'/g, "''")}' -Force`;
+      await execFileAsync('powershell.exe', ['-NoProfile', '-Command', cmd]);
+      return { ok: true, zipPath };
+    } catch (err) {
+      return { ok: false, error: String(err) };
+    }
+  });
+
+  ipcMain.handle('fs:unzipToFolder', async (_e, zipPath: string) => {
+    try {
+      const parent = path.dirname(zipPath);
+      const outDir = await getUniquePath(parent, path.parse(zipPath).name);
+      const cmd = `Expand-Archive -Path '${zipPath.replace(/'/g, "''")}' -DestinationPath '${outDir.replace(/'/g, "''")}' -Force`;
+      await execFileAsync('powershell.exe', ['-NoProfile', '-Command', cmd]);
+      return { ok: true, outDir };
+    } catch (err) {
+      return { ok: false, error: String(err) };
+    }
+  });
+
+  ipcMain.handle('fs:readPreview', async (_e, filePath: string): Promise<QuickLookData> => {
+    const stat = await fsp.stat(filePath);
+    const ext = path.extname(filePath).toLowerCase();
+    const name = path.basename(filePath);
+
+    if (!stat.isDirectory() && IMAGE_EXTS.has(ext) && stat.size < 12 * 1024 * 1024) {
+      const buf = await fsp.readFile(filePath);
+      const mime = ext === '.svg' ? 'image/svg+xml' : `image/${ext.slice(1).replace('jpg', 'jpeg')}`;
+      return {
+        kind: 'image',
+        name,
+        path: filePath,
+        ext,
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        dataUrl: `data:${mime};base64,${buf.toString('base64')}`,
+      };
+    }
+
+    if (!stat.isDirectory() && TEXT_EXTS.has(ext) && stat.size < 512 * 1024) {
+      const content = await fsp.readFile(filePath, 'utf8');
+      return {
+        kind: 'text',
+        name,
+        path: filePath,
+        ext,
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        content: content.slice(0, 24000),
+      };
+    }
+
+    return {
+      kind: 'meta',
+      name,
+      path: filePath,
+      ext,
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+    };
+  });
+
+  ipcMain.handle('livingMusic:saveSnapshot', async (_e, dataUrl: string) => {
+    try {
+      const outDir = path.join(app.getPath('pictures'), 'GlassWidgets');
+      await fsp.mkdir(outDir, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      const outPath = path.join(outDir, `LivingMusic_${stamp}.png`);
+      const base64 = dataUrl.replace(/^data:image\/png;base64,/, '');
+      await fsp.writeFile(outPath, Buffer.from(base64, 'base64'));
+      return { ok: true, path: outPath };
+    } catch (err) {
+      return { ok: false, error: String(err) };
+    }
+  });
+
+  ipcMain.handle('lyrics:fetch', async (_e, title: string, artist: string) => {
+    try {
+      await fsp.mkdir(LYRICS_DIR, { recursive: true });
+      const url = `https://lrclib.net/api/get?track_name=${encodeURIComponent(title)}&artist_name=${encodeURIComponent(artist)}`;
+      const res = await fetch(url, { headers: { 'User-Agent': 'GlassWidgetsAura/2.0' } });
+      if (!res.ok) return null;
+      const data = (await res.json()) as { syncedLyrics?: string; plainLyrics?: string };
+      return { syncedLyrics: data.syncedLyrics, plainLyrics: data.plainLyrics };
+    } catch {
+      return null;
+    }
+  });
+
+  ipcMain.handle('app:notify', (_e, title: string, body: string) => {
+    if (Notification.isSupported()) {
+      new Notification({ title, body }).show();
+    }
+  });
+
+  ipcMain.handle('app:setAutoStart', (_e, enabled: boolean) => {
+    try {
+      app.setLoginItemSettings({ openAtLogin: enabled });
+      return true;
+    } catch {
+      return false;
+    }
+  });
+
+  ipcMain.handle('app:setSkipLoginDelay', async (_e, enabled: boolean) => {
+    if (process.platform !== 'win32') return false;
+    try {
+      const cmd = enabled
+        ? "New-Item -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Serialize' -Force | Out-Null; Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Serialize' -Name 'StartupDelayInMSec' -Type DWord -Value 0"
+        : "Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Serialize' -Name 'StartupDelayInMSec' -ErrorAction SilentlyContinue";
+      await execFileAsync('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', cmd]);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+
+  ipcMain.handle('app:quit', () => {
+    app.quit();
+  });
+}
+
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on('second-instance', (_event, argv) => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+      if (argv.includes('--settings')) {
+        sendTrayAction('open-settings');
+      }
+    }
+  });
+
+  app.whenReady().then(async () => {
+    const cfg = await loadConfig();
+    startWinBridge();
+    registerIpcHandlers();
+    createWindow();
+    startCursorHitTesting();
+    startDesktopWatchers();
+
+    const broadcastTheme = () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('system:themeChanged', getCurrentSystemTheme());
+      }
+    };
+    nativeTheme.on('updated', broadcastTheme);
+    if (process.platform === 'win32') {
+      systemPreferences.on('accent-color-changed', broadcastTheme);
+    }
+
+    if (cfg.general.hideDesktopIcons) {
+      setWindowsDesktopIconsVisibility(true);
+    }
+
+    tray = new Tray(createTrayIcon());
+    tray.setToolTip('GlassWidgets Aura');
+    rebuildTrayMenu();
+    tray.on('double-click', () => sendTrayAction('open-living-music'));
+  });
+
+  app.on('before-quit', async () => {
+    for (const w of desktopWatchers) {
+      try {
+        w.close();
+      } catch {
+        // ignore
+      }
+    }
+    if (hitTestTimer) {
+      clearInterval(hitTestTimer);
+      hitTestTimer = null;
+    }
+    if (bridgeProc) {
+      try {
+        bridgeProc.kill();
+      } catch {
+        // ignore
+      }
+      bridgeProc = null;
+    }
+    if (desktopIconsHiddenByUs) {
+      await setWindowsDesktopIconsVisibility(false);
+    }
+  });
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') app.quit();
+  });
+}
