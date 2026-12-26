@@ -84,6 +84,7 @@ export interface AppConfig {
     hideDesktopIcons: boolean;
     pinToDesktopLayer: boolean;
     hiddenItemPaths: string[];
+    extraAppPaths: string[];
     pinnedFolders: string[];
     desktopViewMode: DesktopViewMode;
     desktopSort: DesktopSortBy;
@@ -206,6 +207,8 @@ export interface ElectronAPI {
     dirPath: string,
     opts?: { showHidden?: boolean; showExtensions?: boolean }
   ) => Promise<{ path: string; items: DesktopItem[]; error?: string }>;
+  listInstalledApps: () => Promise<DesktopItem[]>;
+  getIconsForPaths: (paths: string[]) => Promise<Record<string, string>>;
   searchRecursive: (
     dirPath: string,
     query: string,

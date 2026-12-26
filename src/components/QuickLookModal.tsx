@@ -1,4 +1,5 @@
 import React, { useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { ChevronLeft, ChevronRight, ExternalLink, FileText, X } from 'lucide-react';
 import type { QuickLookData } from '../types';
 import { formatBytes } from '../utils/search';
@@ -38,10 +39,10 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
 
   if (!data) return null;
 
-  return (
+  return createPortal(
     <div
       data-interactive-surface="true"
-      className="fixed inset-0 z-[90] flex items-center justify-center bg-black/50 p-6 backdrop-blur-md"
+      className="fixed inset-0 z-[96] flex items-center justify-center bg-black/55 p-6 backdrop-blur-md"
       onClick={onClose}
     >
       <div
@@ -123,6 +124,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };

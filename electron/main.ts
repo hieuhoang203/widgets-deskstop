@@ -349,6 +349,7 @@ function getDefaultConfig(): AppConfig {
       hideDesktopIcons: false,
       pinToDesktopLayer: true,
       hiddenItemPaths: [],
+      extraAppPaths: [],
       pinnedFolders: [],
       desktopViewMode: 'grid',
       desktopSort: 'name',
@@ -998,6 +999,110 @@ async function lookupFallbackCover(key: string, title: string, artist: string) {
       }
     }
   );
+
+  // Scan ALL installed Windows apps from User/Public Desktop + User/System Start Menu Programs
+  ipcMain.handle('fs:listInstalledApps', async () => {
+    const userDesktop = app.getPath('desktop');
+    const publicDesktop = path.join(process.env.PUBLIC || 'C:\\Users\\Public', 'Desktop');
+    const userStartMenu = path.join(
+      app.getPath('appData'),
+      'Microsoft',
+      'Windows',
+      'Start Menu',
+      'Programs'
+    );
+    const commonStartMenu = path.join(
+      process.env.ProgramData || 'C:\\ProgramData',
+      'Microsoft',
+      'Windows',
+      'Start Menu',
+      'Programs'
+    );
+
+    const roots = [
+      { dir: userDesktop, maxDepth: 0 },
+      { dir: publicDesktop, maxDepth: 0 },
+      { dir: userStartMenu, maxDepth: 3 },
+      { dir: commonStartMenu, maxDepth: 3 },
+    ];
+
+    const ignorePattern =
+      /(uninstall|remove|gỡ cài đặt|readme|license|help|manual|website|documentation|release notes|changelog|visit )/i;
+
+    const seenDisplayNames = new Set<string>();
+    const apps: DesktopItem[] = [];
+
+    const walk = async (dir: string, depth: number, maxDepth: number) => {
+      if (!fs.existsSync(dir)) return;
+      let entries: fs.Dirent[] = [];
+      try {
+        entries = await fsp.readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
+        const fullPath = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (depth < maxDepth) {
+            await walk(fullPath, depth + 1, maxDepth);
+          }
+          continue;
+        }
+        const ext = path.extname(entry.name).toLowerCase();
+        if (!APP_EXTS.has(ext)) continue;
+        const displayName = entry.name.slice(0, -ext.length).trim();
+        if (!displayName || ignorePattern.test(displayName)) continue;
+
+        const key = displayName.toLowerCase();
+        if (seenDisplayNames.has(key)) continue;
+        seenDisplayNames.add(key);
+
+        let size = 0;
+        let mtimeMs = Date.now();
+        try {
+          const st = await fsp.stat(fullPath);
+          size = st.size;
+          mtimeMs = st.mtimeMs;
+        } catch {
+          continue;
+        }
+
+        apps.push({
+          id: fullPath,
+          name: entry.name,
+          displayName,
+          ext,
+          path: fullPath,
+          isDir: false,
+          isApp: true,
+          isArchive: false,
+          isHidden: false,
+          size,
+          mtimeMs,
+          iconDataUrl: iconCache.get(fullPath) || undefined,
+        });
+      }
+    };
+
+    for (const r of roots) {
+      await walk(r.dir, 0, r.maxDepth);
+    }
+
+    apps.sort((a, b) => a.displayName.localeCompare(b.displayName, 'vi'));
+    return apps;
+  });
+
+  // On-demand icon loader for paginated app list (5 apps at a time -> instant UI)
+  ipcMain.handle('fs:getIconsForPaths', async (_e, paths: string[]) => {
+    const out: Record<string, string> = {};
+    for (const p of paths) {
+      const icon = await resolveRealFileIcon(p, false);
+      if (icon) out[p] = icon;
+    }
+    return out;
+  });
 
   ipcMain.handle(
     'fs:searchRecursive',

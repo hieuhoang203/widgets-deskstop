@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AppWindow,
   Archive,
@@ -6,6 +7,8 @@ import {
   ArrowRight,
   ArrowUp,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Download,
   Eye,
@@ -44,7 +47,7 @@ import type {
   QuickLookData,
 } from '../types';
 import { getPlatformAPI } from '../services/platform';
-import { formatBytes, matchesSmartQuery } from '../utils/search';
+import { formatBytes, matchesSmartQuery, stripDiacritics } from '../utils/search';
 import { FileIcon } from '../components/FileIcon';
 import { QuickLookModal } from '../components/QuickLookModal';
 
@@ -120,10 +123,15 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = ({
   const [undoStack, setUndoStack] = useState<RenameHistoryEntry[]>([]);
   const [redoStack, setRedoStack] = useState<RenameHistoryEntry[]>([]);
 
-  // Quick look, Manage Visible Apps modal & Right-click item context menu
+  // Quick look, Manage Visible Apps modal (with full PC apps + 5/page pagination) & Right-click item context menu
   const [quickLook, setQuickLook] = useState<QuickLookData | null>(null);
   const [manageAppsOpen, setManageAppsOpen] = useState(false);
   const [manageFilter, setManageFilter] = useState('');
+  const [manageScope, setManageScope] = useState<'all' | 'visible' | 'apps'>('all');
+  const [managePage, setManagePage] = useState(1);
+  const [installedApps, setInstalledApps] = useState<DesktopItem[]>([]);
+  const [loadingApps, setLoadingApps] = useState(false);
+  const [dynamicIcons, setDynamicIcons] = useState<Record<string, string>>({});
   const [itemMenu, setItemMenu] = useState<{ item: DesktopItem; x: number; y: number } | null>(
     null
   );
@@ -169,8 +177,34 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = ({
       setSpecialPaths(paths);
       loadDirectory(paths.desktop, true);
     });
+    api.listInstalledApps().then((apps) => {
+      setInstalledApps(apps);
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Refresh installed PC apps when opening Manage Apps modal
+  useEffect(() => {
+    if (!manageAppsOpen) return;
+    setManagePage(1);
+    setLoadingApps(true);
+    api.listInstalledApps().then((apps) => {
+      setInstalledApps(apps);
+      setLoadingApps(false);
+    });
+  }, [manageAppsOpen, api]);
+
+  // Load real icons for pinned extra Start Menu apps shown on the Desktop widget
+  useEffect(() => {
+    const extras = config.general.extraAppPaths || [];
+    const missing = extras.filter((p) => !dynamicIcons[p]);
+    if (missing.length === 0) return;
+    api.getIconsForPaths(missing).then((icons) => {
+      if (Object.keys(icons).length > 0) {
+        setDynamicIcons((prev) => ({ ...prev, ...icons }));
+      }
+    });
+  }, [config.general.extraAppPaths, dynamicIcons, api]);
 
   // Auto-reload when user installs/adds/removes apps on Windows Desktop
   useEffect(() => {
@@ -204,14 +238,54 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = ({
     };
   }, [api, recursiveMode, searchQuery, currentPath]);
 
-  // Filter + Hidden items + Smart Search + Date Filter + Sort
+  // Filter + Hidden items + Extra pinned PC apps + Smart Search + Date Filter + Sort
   const hiddenSet = useMemo(
     () => new Set((config.general.hiddenItemPaths || []).map((p) => p.toLowerCase())),
     [config.general.hiddenItemPaths]
   );
+  const extraSet = useMemo(
+    () => new Set((config.general.extraAppPaths || []).map((p) => p.toLowerCase())),
+    [config.general.extraAppPaths]
+  );
+  const desktopPathSet = useMemo(
+    () => new Set(rawItems.map((i) => i.path.toLowerCase())),
+    [rawItems]
+  );
+
+  // Merge Desktop items + user-selected Start Menu apps when viewing main Desktop
+  const mergedDesktopSource = useMemo(() => {
+    if (recursiveMode && recursiveItems) return recursiveItems;
+    const isMainDesktop =
+      !currentPath ||
+      currentPath.toLowerCase() === specialPaths.desktop.toLowerCase();
+    if (!isMainDesktop) return rawItems;
+
+    const extras = installedApps
+      .filter(
+        (appItem) =>
+          extraSet.has(appItem.path.toLowerCase()) &&
+          !desktopPathSet.has(appItem.path.toLowerCase())
+      )
+      .map((appItem) => ({
+        ...appItem,
+        iconDataUrl: appItem.iconDataUrl || dynamicIcons[appItem.path],
+      }));
+
+    return [...rawItems, ...extras];
+  }, [
+    recursiveMode,
+    recursiveItems,
+    currentPath,
+    specialPaths.desktop,
+    rawItems,
+    installedApps,
+    extraSet,
+    desktopPathSet,
+    dynamicIcons,
+  ]);
 
   const visibleItems = useMemo(() => {
-    const source = recursiveMode && recursiveItems ? recursiveItems : rawItems;
+    const source = mergedDesktopSource;
     const now = Date.now();
     const dateCutoff =
       config.general.dateFilter === 'today'
@@ -248,9 +322,7 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = ({
       }
     });
   }, [
-    rawItems,
-    recursiveItems,
-    recursiveMode,
+    mergedDesktopSource,
     hiddenSet,
     filter,
     searchQuery,
@@ -258,6 +330,72 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = ({
     config.general.desktopSort,
     config.general.sortAsc,
   ]);
+
+  // Combined catalog for Manage Visible Apps modal (ALL PC installed apps + Desktop folders/files)
+  const manageCatalog = useMemo(() => {
+    const map = new Map<string, DesktopItem & { fromDesktop: boolean }>();
+    for (const it of rawItems) {
+      map.set(it.path.toLowerCase(), {
+        ...it,
+        iconDataUrl: it.iconDataUrl || dynamicIcons[it.path],
+        fromDesktop: true,
+      });
+    }
+    for (const appItem of installedApps) {
+      const k = appItem.path.toLowerCase();
+      if (!map.has(k)) {
+        map.set(k, {
+          ...appItem,
+          iconDataUrl: appItem.iconDataUrl || dynamicIcons[appItem.path],
+          fromDesktop: false,
+        });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) =>
+      a.displayName.localeCompare(b.displayName, 'vi')
+    );
+  }, [rawItems, installedApps, dynamicIcons]);
+
+  const isItemShownOnWidget = useCallback(
+    (it: DesktopItem & { fromDesktop: boolean }) => {
+      const lower = it.path.toLowerCase();
+      if (it.fromDesktop) return !hiddenSet.has(lower);
+      return extraSet.has(lower);
+    },
+    [hiddenSet, extraSet]
+  );
+
+  const filteredManageItems = useMemo(() => {
+    const q = stripDiacritics(manageFilter.trim());
+    return manageCatalog.filter((it) => {
+      if (manageScope === 'apps' && !it.isApp) return false;
+      if (manageScope === 'visible' && !isItemShownOnWidget(it)) return false;
+      if (q && !stripDiacritics(it.displayName).includes(q)) return false;
+      return true;
+    });
+  }, [manageCatalog, manageFilter, manageScope, isItemShownOnWidget]);
+
+  const MANAGE_PAGE_SIZE = 5;
+  const totalManagePages = Math.max(1, Math.ceil(filteredManageItems.length / MANAGE_PAGE_SIZE));
+  const safeManagePage = Math.min(managePage, totalManagePages);
+  const pagedManageItems = useMemo(() => {
+    const start = (safeManagePage - 1) * MANAGE_PAGE_SIZE;
+    return filteredManageItems.slice(start, start + MANAGE_PAGE_SIZE);
+  }, [filteredManageItems, safeManagePage]);
+
+  // On-demand icon loading for the 5 items on the current modal page
+  useEffect(() => {
+    if (!manageAppsOpen) return;
+    const missing = pagedManageItems
+      .filter((it) => !it.iconDataUrl && !dynamicIcons[it.path])
+      .map((it) => it.path);
+    if (missing.length === 0) return;
+    api.getIconsForPaths(missing).then((icons) => {
+      if (Object.keys(icons).length > 0) {
+        setDynamicIcons((prev) => ({ ...prev, ...icons }));
+      }
+    });
+  }, [manageAppsOpen, pagedManageItems, dynamicIcons, api]);
 
   const selectedItems = useMemo(
     () => visibleItems.filter((i) => selectedIds.has(i.id)),
@@ -1517,331 +1655,402 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = ({
         </div>
       )}
 
-      {/* Batch Rename Modal (F2 on multiple items) */}
-      {batchRenameOpen && (
-        <div
-          data-no-drag="true"
-          className="fixed inset-0 z-[95] flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
-          onClick={() => setBatchRenameOpen(false)}
-        >
+      {/* Batch Rename Modal (F2 on multiple items) — Portaled to body so widget transform never clips it */}
+      {batchRenameOpen &&
+        createPortal(
           <div
-            className="liquid-glass-strong w-full max-w-md rounded-3xl p-5 text-white"
-            onClick={(e) => e.stopPropagation()}
+            data-no-drag="true"
+            data-interactive-surface="true"
+            className="fixed inset-0 z-[96] flex items-center justify-center bg-black/55 p-4 backdrop-blur-md"
+            onClick={() => setBatchRenameOpen(false)}
           >
-            <div className="mb-3 flex items-center justify-between">
-              <h3 className="text-[15px] font-bold">Đổi tên hàng loạt ({selectedItems.length} mục)</h3>
-              <button onClick={() => setBatchRenameOpen(false)}>
-                <X className="h-4 w-4 text-white/70" />
-              </button>
+            <div
+              className="liquid-glass-strong w-full max-w-md rounded-3xl p-5 text-white shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="mb-3 flex items-center justify-between">
+                <h3 className="text-[15px] font-bold">Đổi tên hàng loạt ({selectedItems.length} mục)</h3>
+                <button onClick={() => setBatchRenameOpen(false)}>
+                  <X className="h-4 w-4 text-white/70" />
+                </button>
+              </div>
+              <label className="mb-1 block text-[12px] text-white/75">
+                Mẫu tên (dùng <code>{'{n}'}</code> cho số thứ tự, <code>{'{name}'}</code> cho tên cũ)
+              </label>
+              <input
+                value={batchPattern}
+                onChange={(e) => setBatchPattern(e.target.value)}
+                className="mb-3 w-full rounded-xl bg-black/35 px-3 py-2 text-[13px] text-white outline-none ring-1 ring-white/20 focus:ring-emerald-300"
+                placeholder="Ví dụ: Ảnh {n}"
+              />
+              <div className="glass-scroll mb-4 max-h-40 space-y-1 overflow-y-auto rounded-xl bg-black/25 p-2.5 text-[11.5px]">
+                {selectedItems.slice(0, 100).map((it, i) => {
+                  const base = it.isDir || !it.ext ? it.name : it.name.slice(0, -it.ext.length);
+                  const preview =
+                    batchPattern
+                      .replace(/\{name\}/g, base)
+                      .replace(/\{n\}/g, String(i + 1).padStart(3, '0')) + it.ext;
+                  return (
+                    <div key={it.id} className="flex justify-between gap-2 text-white/80">
+                      <span className="truncate opacity-60">{it.name}</span>
+                      <span className="truncate font-semibold text-emerald-200">→ {preview}</span>
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="flex justify-end gap-2">
+                <button
+                  onClick={() => setBatchRenameOpen(false)}
+                  className="rounded-xl bg-white/10 px-4 py-1.5 text-[12px] hover:bg-white/20"
+                >
+                  Hủy
+                </button>
+                <button
+                  onClick={commitBatchRename}
+                  className="rounded-xl bg-white px-4 py-1.5 text-[12px] font-bold text-slate-900 hover:bg-emerald-100"
+                >
+                  Áp dụng
+                </button>
+              </div>
             </div>
-            <label className="mb-1 block text-[12px] text-white/75">
-              Mẫu tên (dùng <code>{'{n}'}</code> cho số thứ tự, <code>{'{name}'}</code> cho tên cũ)
-            </label>
-            <input
-              value={batchPattern}
-              onChange={(e) => setBatchPattern(e.target.value)}
-              className="mb-3 w-full rounded-xl bg-black/35 px-3 py-2 text-[13px] text-white outline-none ring-1 ring-white/20 focus:ring-emerald-300"
-              placeholder="Ví dụ: Ảnh {n}"
-            />
-            <div className="glass-scroll mb-4 max-h-40 space-y-1 overflow-y-auto rounded-xl bg-black/25 p-2.5 text-[11.5px]">
-              {selectedItems.slice(0, 100).map((it, i) => {
-                const base = it.isDir || !it.ext ? it.name : it.name.slice(0, -it.ext.length);
-                const preview =
-                  batchPattern
-                    .replace(/\{name\}/g, base)
-                    .replace(/\{n\}/g, String(i + 1).padStart(3, '0')) + it.ext;
-                return (
-                  <div key={it.id} className="flex justify-between gap-2 text-white/80">
-                    <span className="truncate opacity-60">{it.name}</span>
-                    <span className="truncate font-semibold text-emerald-200">→ {preview}</span>
-                  </div>
-                );
-              })}
-            </div>
-            <div className="flex justify-end gap-2">
-              <button
-                onClick={() => setBatchRenameOpen(false)}
-                className="rounded-xl bg-white/10 px-4 py-1.5 text-[12px] hover:bg-white/20"
-              >
-                Hủy
-              </button>
-              <button
-                onClick={commitBatchRename}
-                className="rounded-xl bg-white px-4 py-1.5 text-[12px] font-bold text-slate-900 hover:bg-emerald-100"
-              >
-                Áp dụng
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body
+        )}
 
-      {/* Right-click Item Context Menu */}
-      {itemMenu && (
-        <div
-          data-no-drag="true"
-          onClick={() => setItemMenu(null)}
-          onContextMenu={(e) => {
-            e.preventDefault();
-            setItemMenu(null);
-          }}
-          className="fixed inset-0 z-[92]"
-        >
+      {/* Right-click Item Context Menu — Portaled to body */}
+      {itemMenu &&
+        createPortal(
           <div
-            onClick={(e) => e.stopPropagation()}
-            style={{
-              left: Math.min(itemMenu.x, window.innerWidth - 220),
-              top: Math.min(itemMenu.y, window.innerHeight - 310),
+            data-no-drag="true"
+            data-interactive-surface="true"
+            onClick={() => setItemMenu(null)}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setItemMenu(null);
             }}
-            className="liquid-glass-strong fixed w-52 rounded-2xl p-1.5 text-[12px] text-white shadow-2xl"
+            className="fixed inset-0 z-[95]"
           >
-            <button
-              onClick={() => {
-                openItem(itemMenu.item);
-                setItemMenu(null);
+            <div
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                left: Math.min(itemMenu.x, window.innerWidth - 220),
+                top: Math.max(12, Math.min(itemMenu.y, window.innerHeight - 330)),
               }}
-              className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left font-semibold hover:bg-white/18"
+              className="liquid-glass-strong fixed w-52 rounded-2xl p-1.5 text-[12px] text-white shadow-2xl"
             >
-              <span>Mở</span>
-              <span className="text-[10px] text-white/50">Enter</span>
-            </button>
-            <button
-              onClick={() => {
-                openQuickLook(itemMenu.item);
-                setItemMenu(null);
-              }}
-              className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left hover:bg-white/18"
-            >
-              <span>Xem nhanh</span>
-              <span className="text-[10px] text-white/50">Space</span>
-            </button>
-            <button
-              onClick={() => {
-                api.showInExplorer(itemMenu.item.path);
-                setItemMenu(null);
-              }}
-              className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left hover:bg-white/18"
-            >
-              <span>Mở trong Explorer</span>
-              <span className="text-[10px] text-white/50">Ctrl+Enter</span>
-            </button>
-            <div className="my-1 h-px bg-white/10" />
-            <button
-              onClick={() => {
-                setClipboard({ mode: 'copy', paths: selectedItems.map((i) => i.path) });
-                onToast(`Đã sao chép ${selectedItems.length} mục`);
-                setItemMenu(null);
-              }}
-              className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left hover:bg-white/18"
-            >
-              <span>Sao chép</span>
-              <span className="text-[10px] text-white/50">Ctrl+C</span>
-            </button>
-            <button
-              onClick={() => {
-                setClipboard({ mode: 'move', paths: selectedItems.map((i) => i.path) });
-                onToast(`Đã cắt ${selectedItems.length} mục`);
-                setItemMenu(null);
-              }}
-              className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left hover:bg-white/18"
-            >
-              <span>Cắt</span>
-              <span className="text-[10px] text-white/50">Ctrl+X</span>
-            </button>
-            <button
-              onClick={() => {
-                if (selectedItems.length > 1) {
-                  setBatchRenameOpen(true);
-                } else {
-                  setRenamingId(itemMenu.item.id);
-                  setRenameText(itemMenu.item.displayName);
-                }
-                setItemMenu(null);
-              }}
-              className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left hover:bg-white/18"
-            >
-              <span>Đổi tên</span>
-              <span className="text-[10px] text-white/50">F2</span>
-            </button>
-            <button
-              onClick={() => {
-                api.duplicateItems(selectedItems.map((i) => i.path)).then(() => {
-                  onToast(`Đã nhân bản ${selectedItems.length} mục`);
-                  loadDirectory(currentPath, false);
-                });
-                setItemMenu(null);
-              }}
-              className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left hover:bg-white/18"
-            >
-              <span>Nhân bản</span>
-              <span className="text-[10px] text-white/50">Ctrl+Shift+D</span>
-            </button>
-            {itemMenu.item.isDir && (
               <button
                 onClick={() => {
-                  togglePin();
+                  openItem(itemMenu.item);
+                  setItemMenu(null);
+                }}
+                className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left font-semibold hover:bg-white/18"
+              >
+                <span>Mở</span>
+                <span className="text-[10px] text-white/50">Enter</span>
+              </button>
+              <button
+                onClick={() => {
+                  openQuickLook(itemMenu.item);
                   setItemMenu(null);
                 }}
                 className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left hover:bg-white/18"
               >
-                <span>Ghim vào thanh bên</span>
-                <span className="text-[10px] text-white/50">Ctrl+D</span>
-              </button>
-            )}
-            <div className="my-1 h-px bg-white/10" />
-            <button
-              onClick={() => {
-                const targetPath = itemMenu.item.path;
-                onUpdateConfig((p) => {
-                  const list = p.general.hiddenItemPaths || [];
-                  if (list.includes(targetPath)) return p;
-                  return {
-                    ...p,
-                    general: { ...p.general, hiddenItemPaths: [...list, targetPath] },
-                  };
-                });
-                onToast(`Đã ẩn "${itemMenu.item.displayName}" khỏi Desktop Widget`);
-                setItemMenu(null);
-              }}
-              className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left text-amber-200 hover:bg-white/18"
-            >
-              <span>Ẩn khỏi widget này</span>
-              <EyeOff className="h-3.5 w-3.5 opacity-75" />
-            </button>
-            <button
-              onClick={() => {
-                handleDelete(false);
-                setItemMenu(null);
-              }}
-              className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left text-rose-200 hover:bg-rose-500/35"
-            >
-              <span>Xóa vào Thùng rác</span>
-              <span className="text-[10px] text-rose-200/70">Del</span>
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Manage Visible Apps / Items Modal */}
-      {manageAppsOpen && (
-        <div
-          data-no-drag="true"
-          data-interactive-surface="true"
-          className="fixed inset-0 z-[96] flex items-center justify-center bg-black/55 p-4 backdrop-blur-md"
-          onClick={() => setManageAppsOpen(false)}
-        >
-          <div
-            className="liquid-glass-strong flex max-h-[80vh] w-full max-w-lg flex-col overflow-hidden rounded-3xl text-white shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between border-b border-white/12 px-5 py-3.5">
-              <div>
-                <h3 className="text-[15px] font-bold">Chọn App & Mục hiển thị</h3>
-                <p className="text-[11px] text-white/60">
-                  Tick để hiện, bỏ tick để ẩn khỏi Desktop Widget (không xóa file thật)
-                </p>
-              </div>
-              <button
-                onClick={() => setManageAppsOpen(false)}
-                className="rounded-lg p-1 hover:bg-white/15"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="flex items-center gap-2 border-b border-white/10 bg-black/20 px-5 py-2.5">
-              <Search className="h-4 w-4 text-emerald-300" />
-              <input
-                value={manageFilter}
-                onChange={(e) => setManageFilter(e.target.value)}
-                placeholder="Lọc nhanh tên app, thư mục, tệp..."
-                className="flex-1 bg-transparent text-[12.5px] text-white placeholder-white/45 outline-none"
-              />
-              <button
-                onClick={() =>
-                  onUpdateConfig((p) => ({
-                    ...p,
-                    general: { ...p.general, hiddenItemPaths: [] },
-                  }))
-                }
-                className="rounded-lg bg-white/12 px-2.5 py-1 text-[11px] font-semibold hover:bg-white/22"
-              >
-                Hiện tất cả
+                <span>Xem nhanh</span>
+                <span className="text-[10px] text-white/50">Space</span>
               </button>
               <button
                 onClick={() => {
-                  const nonApps = rawItems.filter((i) => !i.isApp).map((i) => i.path);
-                  onUpdateConfig((p) => ({
-                    ...p,
-                    general: { ...p.general, hiddenItemPaths: nonApps },
-                  }));
+                  api.showInExplorer(itemMenu.item.path);
+                  setItemMenu(null);
                 }}
-                className="rounded-lg bg-emerald-400/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-100 hover:bg-emerald-400/35"
+                className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left hover:bg-white/18"
               >
-                Chỉ hiện App
+                <span>Mở trong Explorer</span>
+                <span className="text-[10px] text-white/50">Ctrl+Enter</span>
+              </button>
+              <div className="my-1 h-px bg-white/10" />
+              <button
+                onClick={() => {
+                  setClipboard({ mode: 'copy', paths: selectedItems.map((i) => i.path) });
+                  onToast(`Đã sao chép ${selectedItems.length} mục`);
+                  setItemMenu(null);
+                }}
+                className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left hover:bg-white/18"
+              >
+                <span>Sao chép</span>
+                <span className="text-[10px] text-white/50">Ctrl+C</span>
+              </button>
+              <button
+                onClick={() => {
+                  setClipboard({ mode: 'move', paths: selectedItems.map((i) => i.path) });
+                  onToast(`Đã cắt ${selectedItems.length} mục`);
+                  setItemMenu(null);
+                }}
+                className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left hover:bg-white/18"
+              >
+                <span>Cắt</span>
+                <span className="text-[10px] text-white/50">Ctrl+X</span>
+              </button>
+              <button
+                onClick={() => {
+                  if (selectedItems.length > 1) {
+                    setBatchRenameOpen(true);
+                  } else {
+                    setRenamingId(itemMenu.item.id);
+                    setRenameText(itemMenu.item.displayName);
+                  }
+                  setItemMenu(null);
+                }}
+                className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left hover:bg-white/18"
+              >
+                <span>Đổi tên</span>
+                <span className="text-[10px] text-white/50">F2</span>
+              </button>
+              <button
+                onClick={() => {
+                  api.duplicateItems(selectedItems.map((i) => i.path)).then(() => {
+                    onToast(`Đã nhân bản ${selectedItems.length} mục`);
+                    loadDirectory(currentPath, false);
+                  });
+                  setItemMenu(null);
+                }}
+                className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left hover:bg-white/18"
+              >
+                <span>Nhân bản</span>
+                <span className="text-[10px] text-white/50">Ctrl+Shift+D</span>
+              </button>
+              {itemMenu.item.isDir && (
+                <button
+                  onClick={() => {
+                    togglePin();
+                    setItemMenu(null);
+                  }}
+                  className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left hover:bg-white/18"
+                >
+                  <span>Ghim vào thanh bên</span>
+                  <span className="text-[10px] text-white/50">Ctrl+D</span>
+                </button>
+              )}
+              <div className="my-1 h-px bg-white/10" />
+              <button
+                onClick={() => {
+                  const targetPath = itemMenu.item.path;
+                  onUpdateConfig((p) => {
+                    const list = p.general.hiddenItemPaths || [];
+                    if (list.includes(targetPath)) return p;
+                    return {
+                      ...p,
+                      general: { ...p.general, hiddenItemPaths: [...list, targetPath] },
+                    };
+                  });
+                  onToast(`Đã ẩn "${itemMenu.item.displayName}" khỏi Desktop Widget`);
+                  setItemMenu(null);
+                }}
+                className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left text-amber-200 hover:bg-white/18"
+              >
+                <span>Ẩn khỏi widget này</span>
+                <EyeOff className="h-3.5 w-3.5 opacity-75" />
+              </button>
+              <button
+                onClick={() => {
+                  handleDelete(false);
+                  setItemMenu(null);
+                }}
+                className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left text-rose-200 hover:bg-rose-500/35"
+              >
+                <span>Xóa vào Thùng rác</span>
+                <span className="text-[10px] text-rose-200/70">Del</span>
               </button>
             </div>
+          </div>,
+          document.body
+        )}
 
-            <div className="glass-scroll flex-1 space-y-1 overflow-y-auto p-4 text-[12.5px]">
-              {rawItems
-                .filter((it) =>
-                  !manageFilter.trim()
-                    ? true
-                    : it.displayName.toLowerCase().includes(manageFilter.toLowerCase())
-                )
-                .map((it) => {
-                  const isVisible = !hiddenSet.has(it.path.toLowerCase());
-                  return (
-                    <label
-                      key={it.id}
-                      className={`flex cursor-pointer items-center justify-between gap-3 rounded-xl px-3 py-2 transition ${
-                        isVisible ? 'bg-white/10 hover:bg-white/16' : 'bg-black/20 opacity-55 hover:opacity-80'
-                      }`}
+      {/* Manage Visible Apps / Items Modal — Full PC Apps + 5 apps per page pagination */}
+      {manageAppsOpen &&
+        createPortal(
+          <div
+            data-no-drag="true"
+            data-interactive-surface="true"
+            className="fixed inset-0 z-[96] flex items-center justify-center bg-black/55 p-6 backdrop-blur-md"
+            onClick={() => setManageAppsOpen(false)}
+          >
+            <div
+              className="liquid-glass-strong flex w-full max-w-[540px] flex-col overflow-hidden rounded-3xl text-white shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {/* Header */}
+              <div className="flex items-center justify-between border-b border-white/12 px-5 py-4">
+                <div>
+                  <h3 className="text-[16px] font-bold">Chọn App & Mục hiển thị</h3>
+                  <p className="text-[11.5px] text-white/60">
+                    Đầy đủ ứng dụng trên máy tính ({manageCatalog.length} mục) · 5 mục / trang
+                  </p>
+                </div>
+                <button
+                  onClick={() => setManageAppsOpen(false)}
+                  className="rounded-lg p-1.5 hover:bg-white/15"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              {/* Search + Scope Tabs */}
+              <div className="flex flex-col gap-2.5 border-b border-white/10 bg-black/20 px-5 py-3">
+                <div className="flex items-center gap-2 rounded-xl bg-black/25 px-3 py-1.5 ring-1 ring-white/10">
+                  <Search className="h-4 w-4 text-white/60" />
+                  <input
+                    value={manageFilter}
+                    onChange={(e) => {
+                      setManageFilter(e.target.value);
+                      setManagePage(1);
+                    }}
+                    placeholder="Tìm ứng dụng trên máy tính (VS Code, Spotify, Chrome...)"
+                    className="flex-1 bg-transparent text-[12.5px] text-white placeholder-white/45 outline-none"
+                  />
+                  {manageFilter && (
+                    <button
+                      onClick={() => {
+                        setManageFilter('');
+                        setManagePage(1);
+                      }}
+                      className="text-white/50 hover:text-white"
                     >
-                      <div className="flex min-w-0 items-center gap-2.5">
-                        <FileIcon item={it} size="sm" />
-                        <div className="min-w-0">
-                          <div className="truncate font-medium">{it.displayName}</div>
-                          <div className="text-[10px] text-white/55">
-                            {it.isApp ? 'Ứng dụng' : it.isDir ? 'Thư mục' : it.ext || 'Tệp'}
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                  <div className="flex items-center gap-1.5">
+                    {(
+                      [
+                        ['all', `Tất cả (${manageCatalog.length})`],
+                        ['apps', `Ứng dụng (${manageCatalog.filter((x) => x.isApp).length})`],
+                        [
+                          'visible',
+                          `Đang hiện (${manageCatalog.filter((x) => isItemShownOnWidget(x)).length})`,
+                        ],
+                      ] as const
+                    ).map(([sc, lbl]) => (
+                      <button
+                        key={sc}
+                        type="button"
+                        onClick={() => {
+                          setManageScope(sc);
+                          setManagePage(1);
+                        }}
+                        className={`rounded-lg px-2.5 py-1 font-semibold transition ${
+                          manageScope === sc
+                            ? 'bg-white text-slate-900 shadow'
+                            : 'bg-white/10 text-white/75 hover:bg-white/18 hover:text-white'
+                        }`}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* Paginated List (Exact 5 items per page) */}
+              <div className="min-h-[304px] space-y-1.5 p-4 text-[12.5px]">
+                {loadingApps && manageCatalog.length === 0 ? (
+                  <div className="flex h-[270px] items-center justify-center text-white/60">
+                    Đang quét ứng dụng trên máy tính...
+                  </div>
+                ) : pagedManageItems.length === 0 ? (
+                  <div className="flex h-[270px] items-center justify-center text-white/55">
+                    Không tìm thấy ứng dụng phù hợp
+                  </div>
+                ) : (
+                  pagedManageItems.map((it) => {
+                    const isVisible = isItemShownOnWidget(it);
+                    return (
+                      <label
+                        key={it.id}
+                        className={`flex cursor-pointer items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 transition ${
+                          isVisible
+                            ? 'bg-white/12 ring-1 ring-white/15 hover:bg-white/18'
+                            : 'bg-black/22 opacity-70 hover:bg-white/8 hover:opacity-100'
+                        }`}
+                      >
+                        <div className="flex min-w-0 items-center gap-3">
+                          <FileIcon item={it} size="sm" />
+                          <div className="min-w-0">
+                            <div className="truncate font-semibold">{it.displayName}</div>
+                            <div className="text-[10.5px] text-white/55">
+                              {it.fromDesktop ? 'Desktop' : 'Start Menu'} ·{' '}
+                              {it.isApp ? 'Ứng dụng' : it.isDir ? 'Thư mục' : it.ext || 'Tệp'}
+                            </div>
                           </div>
                         </div>
-                      </div>
-                      <input
-                        type="checkbox"
-                        checked={isVisible}
-                        onChange={() => {
-                          onUpdateConfig((p) => {
-                            const cur = p.general.hiddenItemPaths || [];
+                        <input
+                          type="checkbox"
+                          checked={isVisible}
+                          onChange={() => {
                             const lower = it.path.toLowerCase();
-                            const exists = cur.some((x) => x.toLowerCase() === lower);
-                            const next = exists
-                              ? cur.filter((x) => x.toLowerCase() !== lower)
-                              : [...cur, it.path];
-                            return { ...p, general: { ...p.general, hiddenItemPaths: next } };
-                          });
-                        }}
-                        className="h-4 w-4 accent-emerald-300"
-                      />
-                    </label>
-                  );
-                })}
-            </div>
+                            onUpdateConfig((p) => {
+                              if (it.fromDesktop) {
+                                const cur = p.general.hiddenItemPaths || [];
+                                const isHidden = cur.some((x) => x.toLowerCase() === lower);
+                                const next = isHidden
+                                  ? cur.filter((x) => x.toLowerCase() !== lower)
+                                  : [...cur, it.path];
+                                return { ...p, general: { ...p.general, hiddenItemPaths: next } };
+                              } else {
+                                const cur = p.general.extraAppPaths || [];
+                                const isAdded = cur.some((x) => x.toLowerCase() === lower);
+                                const next = isAdded
+                                  ? cur.filter((x) => x.toLowerCase() !== lower)
+                                  : [...cur, it.path];
+                                return { ...p, general: { ...p.general, extraAppPaths: next } };
+                              }
+                            });
+                          }}
+                          className="h-4 w-4 accent-[var(--glass-accent)]"
+                        />
+                      </label>
+                    );
+                  })
+                )}
+              </div>
 
-            <div className="flex items-center justify-between border-t border-white/12 bg-black/20 px-5 py-3 text-[12px]">
-              <span className="text-white/65">
-                Đang hiện <b>{rawItems.length - hiddenSet.size}</b> / {rawItems.length} mục
-              </span>
-              <button
-                onClick={() => setManageAppsOpen(false)}
-                className="rounded-xl bg-white px-4 py-1.5 font-bold text-slate-900 hover:bg-emerald-100"
-              >
-                Xong
-              </button>
+              {/* Pagination + Done Footer */}
+              <div className="flex items-center justify-between border-t border-white/12 bg-black/20 px-5 py-3 text-[12px]">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={safeManagePage <= 1}
+                    onClick={() => setManagePage((p) => Math.max(1, p - 1))}
+                    className="flex h-8 items-center gap-1 rounded-xl bg-white/10 px-2.5 font-medium transition hover:bg-white/20 disabled:opacity-30"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" /> Trước
+                  </button>
+                  <span className="px-2 font-mono text-[11.5px] text-white/80">
+                    Trang <b>{safeManagePage}</b> / {totalManagePages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={safeManagePage >= totalManagePages}
+                    onClick={() => setManagePage((p) => Math.min(totalManagePages, p + 1))}
+                    className="flex h-8 items-center gap-1 rounded-xl bg-white/10 px-2.5 font-medium transition hover:bg-white/20 disabled:opacity-30"
+                  >
+                    Sau <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                <button
+                  onClick={() => setManageAppsOpen(false)}
+                  className="rounded-xl bg-white px-5 py-1.5 font-bold text-slate-900 shadow hover:bg-white/90"
+                >
+                  Xong
+                </button>
+              </div>
             </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body
+        )}
 
       {/* Quick Look Modal */}
       <QuickLookModal

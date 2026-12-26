@@ -92,6 +92,7 @@ export function createDefaultConfig(): AppConfig {
       hideDesktopIcons: false,
       pinToDesktopLayer: true,
       hiddenItemPaths: [],
+      extraAppPaths: [],
       pinnedFolders: [],
       desktopViewMode: 'grid',
       desktopSort: 'name',
@@ -346,6 +347,12 @@ const webFallbackAPI: ElectronAPI = {
           : item.name.slice(0, -item.ext.length),
     }));
     return { path: dirPath, items };
+  },
+  async listInstalledApps() {
+    return (mockItems['C:\\Users\\Demo\\Desktop'] || []).filter((i) => i.isApp);
+  },
+  async getIconsForPaths() {
+    return {};
   },
   async searchRecursive(_dirPath, _query) {
     return Object.values(mockItems).flat();

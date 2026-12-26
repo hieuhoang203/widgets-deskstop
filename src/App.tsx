@@ -31,51 +31,83 @@ const DEFAULT_SIZES: Record<WidgetKey, { width: number; height?: number }> = {
   desktop: { width: 720, height: 152 },
 };
 
-const BOTTOM_PAIR_GAP = 16;
+const BOTTOM_PAIR_GAP = 18;
+const EDGE_MARGIN = 24;
 
-function computeDesktopAutoWidth(vw: number, musicWidth: number, desktopItemCount: number): number {
-  const maxAvail = Math.max(520, vw - musicWidth - BOTTOM_PAIR_GAP - 56);
-  const ideal = Math.max(560, Math.min(880, desktopItemCount * 92 + 56));
-  return Math.min(maxAvail, ideal);
+function computeEffectiveScale(widgetScale: AppConfig['appearance']['widgetScale'], vw: number, vh: number): number {
+  const userScale =
+    widgetScale === 'compact' ? 0.88 : widgetScale === 'large' ? 1.08 : 1.0;
+  // Responsive downscale on compact screens (e.g. 1280x720, 1366x768) so top & bottom rows never collide
+  const fitW = vw < 1280 ? vw / 1280 : 1;
+  const fitH = vh < 720 ? vh / 720 : 1;
+  return Number(Math.max(0.72, Math.min(1.12, userScale * Math.min(fitW, fitH))).toFixed(3));
+}
+
+function computeDesktopAutoWidth(
+  vw: number,
+  musicWidth: number,
+  desktopItemCount: number,
+  scale: number
+): number {
+  const scaledMusicW = musicWidth * scale;
+  const maxScaledAvail = Math.max(360, vw - scaledMusicW - BOTTOM_PAIR_GAP - EDGE_MARGIN * 2);
+  const maxUnscaled = Math.floor(maxScaledAvail / scale);
+  const idealUnscaled = Math.max(520, Math.min(860, desktopItemCount * 92 + 56));
+  return Math.max(360, Math.min(maxUnscaled, idealUnscaled));
 }
 
 function resolvePosition(
   key: WidgetKey,
   raw: WidgetPosition,
-  desktopItemCount = 6,
-  musicWidth = 420
+  desktopItemCount: number,
+  musicWidth: number,
+  scale: number
 ): WidgetPosition {
   const vw = window.innerWidth;
   const vh = window.innerHeight;
   const h = raw.height ?? DEFAULT_SIZES[key].height;
   let w = raw.width ?? DEFAULT_SIZES[key].width;
 
-  const autoDesktopW = computeDesktopAutoWidth(vw, musicWidth, desktopItemCount);
+  const autoDesktopW = computeDesktopAutoWidth(vw, musicWidth, desktopItemCount, scale);
   if (w === -1 && key === 'desktop') {
     w = autoDesktopW;
   }
 
+  // Clamp unscaled width so scaled width never exceeds viewport bounds
+  const maxAllowedUnscaledW = Math.max(260, Math.floor((vw - EDGE_MARGIN * 2) / scale));
+  w = Math.min(w, maxAllowedUnscaledW);
+
+  const scaledW = w * scale;
+  const scaledH = (h || 152) * scale;
+  const scaledMusicW = musicWidth * scale;
+  const scaledAutoDesktopW = autoDesktopW * scale;
+
   let x = raw.x;
   let y = raw.y;
+
   if (x === -1) {
-    x = Math.max(16, Math.round((vw - w) / 2));
+    x = Math.max(EDGE_MARGIN, Math.round((vw - scaledW) / 2));
   } else if (x === -2) {
-    x = Math.max(16, vw - w - 28);
+    x = Math.max(EDGE_MARGIN, Math.round(vw - scaledW - EDGE_MARGIN));
   } else if (x === -4) {
-    // Left half of centered bottom pair: [Music] --16px-- [Desktop]
-    const totalW = musicWidth + BOTTOM_PAIR_GAP + autoDesktopW;
-    x = Math.max(20, Math.round((vw - totalW) / 2));
+    // Left half of centered bottom pair using REAL SCALED widths (zero overlap at any scale!)
+    const totalScaledW = scaledMusicW + BOTTOM_PAIR_GAP + scaledAutoDesktopW;
+    x = Math.max(EDGE_MARGIN, Math.round((vw - totalScaledW) / 2));
   } else if (x === -5) {
-    // Right half of centered bottom pair: immediately next to Music with 16px gap
-    const totalW = musicWidth + BOTTOM_PAIR_GAP + w;
-    const startX = Math.max(20, Math.round((vw - totalW) / 2));
-    x = startX + musicWidth + BOTTOM_PAIR_GAP;
+    // Right half of centered bottom pair: exact BOTTOM_PAIR_GAP after Music's scaled right edge
+    const totalScaledW = scaledMusicW + BOTTOM_PAIR_GAP + scaledW;
+    const startX = Math.max(EDGE_MARGIN, Math.round((vw - totalScaledW) / 2));
+    x = Math.round(startX + scaledMusicW + BOTTOM_PAIR_GAP);
+  } else {
+    x = Math.max(8, Math.min(Math.round(vw - scaledW - 8), x));
   }
 
   if (y === -2) {
-    y = Math.max(190, Math.min(vh - (h || 460) - 48, Math.round(vh * 0.25)));
+    y = Math.max(190, Math.min(Math.round(vh - scaledH - 48), Math.round(vh * 0.25)));
   } else if (y === -3) {
-    y = Math.max(24, vh - (h || 152) - 28);
+    y = Math.max(EDGE_MARGIN, Math.round(vh - scaledH - EDGE_MARGIN));
+  } else {
+    y = Math.max(8, Math.min(Math.round(vh - Math.min(scaledH, 140) - 8), y));
   }
 
   return { x, y, width: w, height: h };
@@ -333,8 +365,15 @@ export const App: React.FC = () => {
   const centerWidget = useCallback(
     (key: WidgetKey) => {
       const vw = window.innerWidth;
-      const cur = resolvePosition(key, config.positions[key]);
-      const cx = Math.max(16, Math.round((vw - (cur.width || DEFAULT_SIZES[key].width)) / 2));
+      const effScale = computeEffectiveScale(
+        config.appearance.widgetScale,
+        vw,
+        window.innerHeight
+      );
+      const mW = config.positions.music.width || DEFAULT_SIZES.music.width;
+      const cur = resolvePosition(key, config.positions[key], desktopItemCount, mW, effScale);
+      const scaledW = (cur.width || DEFAULT_SIZES[key].width) * effScale;
+      const cx = Math.max(EDGE_MARGIN, Math.round((vw - scaledW) / 2));
       updateConfig((p) => ({
         ...p,
         positions: {
@@ -344,7 +383,7 @@ export const App: React.FC = () => {
       }));
       showToast('Đã căn giữa ngang widget');
     },
-    [config.positions, updateConfig, showToast]
+    [config.positions, config.appearance.widgetScale, desktopItemCount, updateConfig, showToast]
   );
 
   const resetPositions = useCallback(() => {
@@ -408,23 +447,55 @@ export const App: React.FC = () => {
     setZOrder((prev) => [...prev.filter((k) => k !== key), key]);
   };
 
-  const scaleFactor =
-    config.appearance.widgetScale === 'compact'
-      ? 0.92
-      : config.appearance.widgetScale === 'large'
-      ? 1.06
-      : 1;
+  const scaleFactor = computeEffectiveScale(
+    config.appearance.widgetScale,
+    window.innerWidth,
+    window.innerHeight
+  );
 
   void viewportTick;
 
-  // Compute bounding rects of all visible widgets for Smart Snap alignment
+  // Compute bounding rects of all visible widgets using exact scaled geometry + collision guard
   const musicW = config.positions.music.width || DEFAULT_SIZES.music.width;
   const resolved = {
-    calendarFocus: resolvePosition('calendarFocus', config.positions.calendarFocus),
-    music: resolvePosition('music', config.positions.music, desktopItemCount, musicW),
-    system: resolvePosition('system', config.positions.system),
-    desktop: resolvePosition('desktop', config.positions.desktop, desktopItemCount, musicW),
+    calendarFocus: resolvePosition(
+      'calendarFocus',
+      config.positions.calendarFocus,
+      desktopItemCount,
+      musicW,
+      scaleFactor
+    ),
+    music: resolvePosition('music', config.positions.music, desktopItemCount, musicW, scaleFactor),
+    system: resolvePosition('system', config.positions.system, desktopItemCount, musicW, scaleFactor),
+    desktop: resolvePosition(
+      'desktop',
+      config.positions.desktop,
+      desktopItemCount,
+      musicW,
+      scaleFactor
+    ),
   };
+
+  // Collision guard: guarantee Music & Desktop NEVER overlap on the bottom row (at any scale, count, or saved layout)
+  if (config.widgets.music && config.widgets.desktop) {
+    const mScaledW = (resolved.music.width || DEFAULT_SIZES.music.width) * scaleFactor;
+    const dScaledW = (resolved.desktop.width || DEFAULT_SIZES.desktop.width) * scaleFactor;
+    const sameBottomBand = Math.abs(resolved.music.y - resolved.desktop.y) < 130;
+    const horizontalOverlap =
+      resolved.music.x < resolved.desktop.x + dScaledW + BOTTOM_PAIR_GAP &&
+      resolved.desktop.x < resolved.music.x + mScaledW + BOTTOM_PAIR_GAP;
+
+    if (sameBottomBand && horizontalOverlap) {
+      const vw = window.innerWidth;
+      const totalScaledW = mScaledW + BOTTOM_PAIR_GAP + dScaledW;
+      const startX = Math.max(EDGE_MARGIN, Math.round((vw - totalScaledW) / 2));
+      resolved.music = { ...resolved.music, x: startX };
+      resolved.desktop = {
+        ...resolved.desktop,
+        x: Math.round(startX + mScaledW + BOTTOM_PAIR_GAP),
+      };
+    }
+  }
 
   const allSnapRects: SnapRect[] = (
     ['calendarFocus', 'music', 'system', 'desktop'] as WidgetKey[]
@@ -704,10 +775,7 @@ export const App: React.FC = () => {
           id="desktop"
           label="Desktop"
           position={resolved.desktop}
-          width={Math.min(
-            resolved.desktop.width || DEFAULT_SIZES.desktop.width,
-            window.innerWidth - 32
-          )}
+          width={resolved.desktop.width || DEFAULT_SIZES.desktop.width}
           height={resolved.desktop.height || DEFAULT_SIZES.desktop.height}
           minWidth={420}
           maxWidth={Math.max(900, window.innerWidth - 40)}

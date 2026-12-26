@@ -27,6 +27,8 @@ const api: ElectronAPI = {
   toggleMute: () => ipcRenderer.invoke('system:toggleMute'),
   getSpecialPaths: () => ipcRenderer.invoke('fs:specialPaths'),
   listDir: (dirPath, opts) => ipcRenderer.invoke('fs:listDir', dirPath, opts),
+  listInstalledApps: () => ipcRenderer.invoke('fs:listInstalledApps'),
+  getIconsForPaths: (paths) => ipcRenderer.invoke('fs:getIconsForPaths', paths),
   searchRecursive: (dirPath, query, maxResults) =>
     ipcRenderer.invoke('fs:searchRecursive', dirPath, query, maxResults),
   openItem: (itemPath) => ipcRenderer.invoke('fs:openItem', itemPath),

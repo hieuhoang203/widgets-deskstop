@@ -202,11 +202,7 @@ export const GlassPanel: React.FC<GlassPanelProps> = ({
     window.addEventListener('mouseup', onMouseUp);
   };
 
-  const effectiveScale = dragging
-    ? scale * 1.012
-    : hovered && !editMode && !resizing
-    ? scale * 1.008
-    : scale;
+  const effectiveScale = dragging ? scale * 1.008 : scale;
 
   return (
     <div
@@ -224,7 +220,7 @@ export const GlassPanel: React.FC<GlassPanelProps> = ({
         height: resizableHeight && height ? height : undefined,
         zIndex: dragging || resizing ? 65 : hovered ? zIndex + 5 : zIndex,
         transform: `scale(${effectiveScale})`,
-        transformOrigin: 'center center',
+        transformOrigin: 'top left',
       }}
       className={`liquid-glass fixed rounded-[26px] ${
         editMode
