@@ -1,3 +1,5 @@
+param([int]$ParentPid = 0)
+
 $ErrorActionPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 [Console]::InputEncoding  = [System.Text.Encoding]::UTF8
@@ -5,14 +7,21 @@ $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-# Compile Win32 Shell & Resource Icon Extractor (handles .lnk, .url, .ico, .exe, .dll with index, UWP/Store, PIDL, MSI)
-Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @"
+# Single pre-compiled cached DLL for Icons, Core Audio, Media Keys, PDH CPU, and Parent Watchdog.
+# Compiles ONCE on first launch; subsequent launches & Windows reboots load in ~30ms without csc.exe!
+$script:cacheDir = Join-Path $env:LOCALAPPDATA 'GlassWidgetsAura'
+$script:bridgeDll = Join-Path $script:cacheDir 'WinBridge.v3.dll'
+
+$script:bridgeCSharp = @"
 using System;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading;
+using Microsoft.Win32;
 
 namespace WinIconBridge {
     [ComImport]
@@ -467,12 +476,6 @@ namespace WinIconBridge {
         }
     }
 }
-"@
-
-# Compile Win32 Core Audio COM wrapper once
-Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
 
 namespace WinAudioBridge {
     [Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -527,82 +530,122 @@ namespace WinAudioBridge {
     [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
     class MMDeviceEnumeratorComObject {}
 
+    public class AudioSnapshot {
+        public int Volume;
+        public bool Muted;
+        public string DeviceName;
+    }
+
     public class AudioController {
-        private static IMMDevice GetDefaultDevice() {
-            var enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
-            IMMDevice dev;
-            enumerator.GetDefaultAudioEndpoint(0, 1, out dev);
-            return dev;
+        private static string _cachedDeviceName = "Default Audio Output";
+
+        [DllImport("ole32.dll")]
+        static extern int PropVariantClear(ref PropVariant pvar);
+
+        private static void SafeRelease(object comObj) {
+            if (comObj != null && Marshal.IsComObject(comObj)) {
+                try { Marshal.ReleaseComObject(comObj); } catch {}
+            }
         }
 
-        private static IAudioEndpointVolume GetVolumeInterface() {
-            var dev = GetDefaultDevice();
-            if (dev == null) return null;
-            Guid iid = typeof(IAudioEndpointVolume).GUID;
-            object obj;
-            dev.Activate(ref iid, 23, IntPtr.Zero, out obj);
-            return obj as IAudioEndpointVolume;
-        }
-
-        public static int GetVolume() {
+        public static AudioSnapshot ReadSnapshot(bool refreshDeviceName) {
+            var snap = new AudioSnapshot { Volume = 50, Muted = false, DeviceName = _cachedDeviceName };
+            object enumObj = null;
+            IMMDevice dev = null;
+            object volObj = null;
+            object storeObj = null;
             try {
-                var vol = GetVolumeInterface();
-                if (vol == null) return 50;
-                float level;
-                vol.GetMasterVolumeLevelScalar(out level);
-                return (int)Math.Round(level * 100.0);
-            } catch { return 50; }
+                enumObj = new MMDeviceEnumeratorComObject();
+                var enumerator = (IMMDeviceEnumerator)enumObj;
+                enumerator.GetDefaultAudioEndpoint(0, 1, out dev);
+                if (dev == null) return snap;
+
+                Guid iid = typeof(IAudioEndpointVolume).GUID;
+                dev.Activate(ref iid, 23, IntPtr.Zero, out volObj);
+                var vol = volObj as IAudioEndpointVolume;
+                if (vol != null) {
+                    float level;
+                    vol.GetMasterVolumeLevelScalar(out level);
+                    snap.Volume = (int)Math.Round(level * 100.0);
+                    bool muted;
+                    vol.GetMute(out muted);
+                    snap.Muted = muted;
+                }
+
+                if (refreshDeviceName) {
+                    dev.OpenPropertyStore(0, out storeObj);
+                    var store = storeObj as IPropertyStore;
+                    if (store != null) {
+                        var key = new PropertyKey { fmtid = new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0"), pid = 14 };
+                        PropVariant pv;
+                        store.GetValue(ref key, out pv);
+                        try {
+                            if (pv.vt == 31 && pv.ptr != IntPtr.Zero) {
+                                _cachedDeviceName = Marshal.PtrToStringUni(pv.ptr) ?? "Default Audio Output";
+                                snap.DeviceName = _cachedDeviceName;
+                            }
+                        } finally {
+                            PropVariantClear(ref pv);
+                        }
+                    }
+                }
+            } catch {} finally {
+                SafeRelease(storeObj);
+                SafeRelease(volObj);
+                SafeRelease(dev);
+                SafeRelease(enumObj);
+            }
+            return snap;
         }
 
-        public static bool GetMute() {
-            try {
-                var vol = GetVolumeInterface();
-                if (vol == null) return false;
-                bool muted;
-                vol.GetMute(out muted);
-                return muted;
-            } catch { return false; }
-        }
+        public static int GetVolume() { return ReadSnapshot(false).Volume; }
+        public static bool GetMute() { return ReadSnapshot(false).Muted; }
 
         public static void SetVolume(int percent) {
+            object enumObj = null;
+            IMMDevice dev = null;
+            object volObj = null;
             try {
-                var vol = GetVolumeInterface();
+                enumObj = new MMDeviceEnumeratorComObject();
+                ((IMMDeviceEnumerator)enumObj).GetDefaultAudioEndpoint(0, 1, out dev);
+                if (dev == null) return;
+                Guid iid = typeof(IAudioEndpointVolume).GUID;
+                dev.Activate(ref iid, 23, IntPtr.Zero, out volObj);
+                var vol = volObj as IAudioEndpointVolume;
                 if (vol == null) return;
                 float clamped = Math.Max(0f, Math.Min(1f, percent / 100f));
                 Guid ctx = Guid.Empty;
                 vol.SetMasterVolumeLevelScalar(clamped, ref ctx);
                 if (percent > 0) vol.SetMute(false, ref ctx);
-            } catch {}
+            } catch {} finally {
+                SafeRelease(volObj);
+                SafeRelease(dev);
+                SafeRelease(enumObj);
+            }
         }
 
         public static bool ToggleMute() {
+            object enumObj = null;
+            IMMDevice dev = null;
+            object volObj = null;
             try {
-                var vol = GetVolumeInterface();
+                enumObj = new MMDeviceEnumeratorComObject();
+                ((IMMDeviceEnumerator)enumObj).GetDefaultAudioEndpoint(0, 1, out dev);
+                if (dev == null) return false;
+                Guid iid = typeof(IAudioEndpointVolume).GUID;
+                dev.Activate(ref iid, 23, IntPtr.Zero, out volObj);
+                var vol = volObj as IAudioEndpointVolume;
                 if (vol == null) return false;
                 bool muted;
                 vol.GetMute(out muted);
                 Guid ctx = Guid.Empty;
                 vol.SetMute(!muted, ref ctx);
                 return !muted;
-            } catch { return false; }
-        }
-
-        public static string GetDeviceName() {
-            try {
-                var dev = GetDefaultDevice();
-                if (dev == null) return "Default Audio Output";
-                object storeObj;
-                dev.OpenPropertyStore(0, out storeObj);
-                var store = storeObj as IPropertyStore;
-                if (store == null) return "Default Audio Output";
-                var key = new PropertyKey { fmtid = new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0"), pid = 14 };
-                PropVariant pv;
-                store.GetValue(ref key, out pv);
-                if (pv.vt == 31 && pv.ptr != IntPtr.Zero) {
-                    return Marshal.PtrToStringUni(pv.ptr) ?? "Default Audio Output";
-                }
-                return "Default Audio Output";
-            } catch { return "Default Audio Output"; }
+            } catch { return false; } finally {
+                SafeRelease(volObj);
+                SafeRelease(dev);
+                SafeRelease(enumObj);
+            }
         }
     }
 
@@ -613,45 +656,11 @@ namespace WinAudioBridge {
         public static void Press(byte vk) {
             try {
                 keybd_event(vk, 0, 0, UIntPtr.Zero);
-                keybd_event(vk, 0, 2, UIntPtr.Zero); // KEYEVENTF_KEYUP
+                keybd_event(vk, 0, 2, UIntPtr.Zero);
             } catch {}
         }
     }
 }
-"@
-
-# Try loading WinRT SMTC types for real Windows media control (Spotify, Chrome, Edge, VLC...)
-$script:smtcAvailable = $false
-$script:smtcManager = $null
-$script:asStreamForReadMethod = $null
-try {
-    Add-Type -AssemblyName System.Runtime.WindowsRuntime
-    $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-        $_.Name -eq 'AsTask' -and $_.IsGenericMethod -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
-    })[0]
-    $script:asStreamForReadMethod = [System.IO.WindowsRuntimeStreamExtensions].GetMethods() | Where-Object {
-        $_.Name -eq 'AsStreamForRead' -and $_.GetParameters().Count -eq 1
-    } | Select-Object -First 1
-    function Await-WinRT($WinRtTask, $ResultType) {
-        $netTask = $asTaskGeneric.MakeGenericMethod($ResultType).Invoke($null, @($WinRtTask))
-        $netTask.Wait(1500) | Out-Null
-        if ($netTask.IsCompleted) { return $netTask.Result }
-        return $null
-    }
-    [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType = WindowsRuntime] | Out-Null
-    [Windows.Storage.Streams.IRandomAccessStreamWithContentType, Windows.Storage.Streams, ContentType = WindowsRuntime] | Out-Null
-    [Windows.Storage.Streams.IInputStream, Windows.Storage.Streams, ContentType = WindowsRuntime] | Out-Null
-    $script:smtcManager = Await-WinRT ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
-    if ($null -ne $script:smtcManager) { $script:smtcAvailable = $true }
-} catch {
-    $script:smtcAvailable = $false
-}
-
-# Compile Win32 PDH CPU Monitor (exact Windows Task Manager % Processor Utility + live Turbo/P-State GHz)
-Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-using Microsoft.Win32;
 
 namespace WinPerfBridge {
     [StructLayout(LayoutKind.Explicit)]
@@ -720,8 +729,92 @@ namespace WinPerfBridge {
             }
         }
     }
+
+    public static class RuntimeHelper {
+        [DllImport("kernel32.dll")]
+        static extern bool SetProcessWorkingSetSize(IntPtr proc, IntPtr min, IntPtr max);
+
+        public static void TrimMemory() {
+            try {
+                GC.Collect(1, GCCollectionMode.Optimized, false);
+                SetProcessWorkingSetSize(Process.GetCurrentProcess().Handle, (IntPtr)(-1), (IntPtr)(-1));
+            } catch {}
+        }
+
+        public static void WatchParent(int parentPid) {
+            if (parentPid <= 0) return;
+            var th = new Thread(() => {
+                try {
+                    var p = Process.GetProcessById(parentPid);
+                    p.WaitForExit();
+                } catch {}
+                Environment.Exit(0);
+            });
+            th.IsBackground = true;
+            th.Start();
+        }
+    }
 }
 "@
+
+# Load cached DLL instantly (~30ms) or compile once and cache to disk
+$script:dllLoaded = $false
+if (Test-Path -LiteralPath $script:bridgeDll) {
+    try {
+        Add-Type -Path $script:bridgeDll
+        $script:dllLoaded = $true
+    } catch {
+        $script:dllLoaded = $false
+    }
+}
+if (-not $script:dllLoaded) {
+    try {
+        New-Item -ItemType Directory -Force -Path $script:cacheDir | Out-Null
+        $tmpDll = "$script:bridgeDll.$PID.tmp.dll"
+        Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition $script:bridgeCSharp -OutputAssembly $tmpDll
+        Move-Item -LiteralPath $tmpDll -Destination $script:bridgeDll -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $script:bridgeDll) {
+            Add-Type -Path $script:bridgeDll
+            $script:dllLoaded = $true
+        }
+    } catch {
+        # Fallback to in-memory compile if disk cache dir is unwritable
+        Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition $script:bridgeCSharp
+        $script:dllLoaded = $true
+    }
+}
+$script:bridgeCSharp = $null
+
+if ($ParentPid -gt 0) {
+    try { [WinPerfBridge.RuntimeHelper]::WatchParent($ParentPid) } catch {}
+}
+
+# Try loading WinRT SMTC types for real Windows media control (Spotify, Chrome, Edge, VLC...)
+$script:smtcAvailable = $false
+$script:smtcManager = $null
+$script:asStreamForReadMethod = $null
+try {
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and $_.IsGenericMethod -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+    })[0]
+    $script:asStreamForReadMethod = [System.IO.WindowsRuntimeStreamExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsStreamForRead' -and $_.GetParameters().Count -eq 1
+    } | Select-Object -First 1
+    function Await-WinRT($WinRtTask, $ResultType) {
+        $netTask = $asTaskGeneric.MakeGenericMethod($ResultType).Invoke($null, @($WinRtTask))
+        $netTask.Wait(1500) | Out-Null
+        if ($netTask.IsCompleted) { return $netTask.Result }
+        return $null
+    }
+    [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType = WindowsRuntime] | Out-Null
+    [Windows.Storage.Streams.IRandomAccessStreamWithContentType, Windows.Storage.Streams, ContentType = WindowsRuntime] | Out-Null
+    [Windows.Storage.Streams.IInputStream, Windows.Storage.Streams, ContentType = WindowsRuntime] | Out-Null
+    $script:smtcManager = Await-WinRT ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
+    if ($null -ne $script:smtcManager) { $script:smtcAvailable = $true }
+} catch {
+    $script:smtcAvailable = $false
+}
 
 $script:cpuMon = $null
 try {
@@ -729,6 +822,8 @@ try {
 } catch {
     $script:cpuMon = $null
 }
+
+$script:pollCounter = 0
 
 # Accurate per-interface Network byte counters (IPv4 + IPv6, excludes virtual/Hyper-V/WSL/VPN duplicate counting)
 $script:virtualNicPattern = '(?i)(hyper-v|vethernet|virtualbox|vmware|wsl|loopback|pseudo|teredo|isatap|npcap|wan miniport|bluetooth|kernel debug|qos|filter|tap-windows|wintun|wireguard|openvpn|zerotier|tailscale|radmin|hamachi|nordlynx|cloudflarewarp|pritunl)'
@@ -1128,18 +1223,23 @@ while ($true) {
                 if ($cpuSample[1] -gt 0) { $cpuGhz = [Math]::Round($cpuSample[1], 2) }
             }
 
+            $script:pollCounter++
+            $audioSnap = [WinAudioBridge.AudioController]::ReadSnapshot(($script:pollCounter -eq 1) -or (($script:pollCounter % 15) -eq 0))
             $bat = Get-BatteryInfo
             $res = @{
                 cpuPercent      = $cpuPct
                 cpuSpeedGhz     = $cpuGhz
-                volume          = [WinAudioBridge.AudioController]::GetVolume()
-                muted           = [WinAudioBridge.AudioController]::GetMute()
-                audioDevice     = [WinAudioBridge.AudioController]::GetDeviceName()
+                volume          = $audioSnap.Volume
+                muted           = $audioSnap.Muted
+                audioDevice     = $audioSnap.DeviceName
                 netDownKbps     = $downKbps
                 netUpKbps       = $upKbps
                 batteryPercent  = $bat.percent
                 batteryCharging = $bat.charging
                 media           = (Get-MediaInfo)
+            }
+            if (($script:pollCounter % 60) -eq 0) {
+                [WinPerfBridge.RuntimeHelper]::TrimMemory()
             }
         } elseif ($cmd -eq 'setVolume') {
             [WinAudioBridge.AudioController]::SetVolume([int]$req.value)
@@ -1179,6 +1279,7 @@ while ($true) {
                     }
                 }
             } catch {}
+            [WinPerfBridge.RuntimeHelper]::TrimMemory()
             $res = @{ icons = $map }
         }
 

@@ -23,7 +23,7 @@ function formatTimeSec(sec: number): string {
   return `${m}:${String(rem).padStart(2, '0')}`;
 }
 
-export const MusicWidget: React.FC<MusicWidgetProps> = ({
+export const MusicWidget: React.FC<MusicWidgetProps> = React.memo(({
   track,
   ecoMode,
   onTogglePlay,
@@ -223,4 +223,4 @@ export const MusicWidget: React.FC<MusicWidgetProps> = ({
       </div>
     </div>
   );
-};
+});

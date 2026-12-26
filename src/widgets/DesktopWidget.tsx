@@ -68,7 +68,7 @@ interface RenameHistoryEntry {
   pairs: Array<{ oldPath: string; newPath: string }>;
 }
 
-export const DesktopWidget: React.FC<DesktopWidgetProps> = ({
+export const DesktopWidget: React.FC<DesktopWidgetProps> = React.memo(({
   config,
   compactDock = false,
   onVisibleCountChange,
@@ -178,22 +178,21 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = ({
       setSpecialPaths(paths);
       loadDirectory(paths.desktop, true);
     });
-    api.listInstalledApps().then((apps) => {
-      setInstalledApps(apps);
-    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Refresh installed PC apps when opening Manage Apps modal
+  // Lazily scan installed Start Menu apps ONLY when needed (user has pinned extra apps or opened Manage Apps)
   useEffect(() => {
-    if (!manageAppsOpen) return;
-    setManagePage(1);
+    if (!manageAppsOpen && (config.general.extraAppPaths || []).length === 0) return;
+    if (installedApps.length > 0 && !manageAppsOpen) return;
+    if (manageAppsOpen) setManagePage(1);
     setLoadingApps(true);
     api.listInstalledApps().then((apps) => {
       setInstalledApps(apps);
       setLoadingApps(false);
     });
-  }, [manageAppsOpen, api]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [manageAppsOpen, config.general.extraAppPaths?.length]);
 
   // Load real icons for pinned extra Start Menu apps shown on the Desktop widget
   useEffect(() => {
@@ -1566,7 +1565,7 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = ({
           }}
           className={`relative flex-1 ${
             compactDock
-              ? 'dock-scroll overflow-x-auto overflow-y-hidden pt-1.5 pb-2.5'
+              ? 'dock-scroll overflow-x-auto overflow-y-hidden pt-1 pb-2'
               : 'glass-scroll overflow-y-auto px-5 py-4'
           }`}
         >
@@ -2186,4 +2185,4 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = ({
       />
     </div>
   );
-};
+});

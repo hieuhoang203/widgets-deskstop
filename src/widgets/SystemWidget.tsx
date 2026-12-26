@@ -18,7 +18,7 @@ function formatNetSpeed(kbps: number): string {
   return `${kbps} KB/s`;
 }
 
-export const SystemWidget: React.FC<SystemWidgetProps> = ({
+export const SystemWidget: React.FC<SystemWidgetProps> = React.memo(({
   metrics,
   netHistory,
   onToggleMute,
@@ -238,4 +238,4 @@ export const SystemWidget: React.FC<SystemWidgetProps> = ({
       </div>
     </div>
   );
-};
+});

@@ -20,7 +20,7 @@ interface CalendarFocusWidgetProps {
 
 const WEEKDAYS = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'];
 
-export const CalendarFocusWidget: React.FC<CalendarFocusWidgetProps> = ({
+export const CalendarFocusWidget: React.FC<CalendarFocusWidgetProps> = React.memo(({
   now,
   focus,
   onUpdateFocus,
@@ -314,4 +314,4 @@ export const CalendarFocusWidget: React.FC<CalendarFocusWidgetProps> = ({
       )}
     </div>
   );
-};
+});

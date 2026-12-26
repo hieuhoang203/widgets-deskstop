@@ -218,18 +218,36 @@ export const App: React.FC = () => {
       loaded.presets = BUILTIN_PRESETS.concat(
         (loaded.presets || []).filter((p) => !p.builtIn)
       );
-      // Auto-upgrade previous layouts & 136px bottom dock height to 152px breathing room
+      // Auto-upgrade previous layouts & hardcoded bottom dock coordinates to dynamic aligned sentinels
+      let migrated = false;
       if (
         (loaded.positions.music?.y === 26 && loaded.positions.desktop?.y === -2) ||
         (loaded.positions.music?.x === 28 && loaded.positions.desktop?.y === -3)
       ) {
         loaded.positions = createDefaultConfig().positions;
-        api.saveConfig(loaded);
-      } else if (loaded.positions.desktop?.height === 136) {
-        loaded.positions.desktop.height = 152;
-        if (loaded.positions.music?.height === 136) {
+        migrated = true;
+      } else {
+        if (loaded.positions.desktop?.height === 136 || loaded.positions.music?.height === 136) {
+          loaded.positions.desktop.height = 152;
           loaded.positions.music.height = 152;
+          migrated = true;
         }
+        // Keep compact Desktop Dock dynamically bottom-aligned with Music at any widgetScale / resolution
+        if (
+          loaded.positions.desktop &&
+          (loaded.positions.desktop.height || 152) <= 190 &&
+          loaded.positions.desktop.y > 0
+        ) {
+          loaded.positions.desktop = {
+            x: -5,
+            y: -3,
+            width: -1,
+            height: loaded.positions.music?.height || 152,
+          };
+          migrated = true;
+        }
+      }
+      if (migrated) {
         api.saveConfig(loaded);
       }
       loaded.locked = true;
@@ -298,15 +316,34 @@ export const App: React.FC = () => {
     api.updateInteractiveRects({ captureAll: false, rects });
   }, [api, captureAllMouse]);
 
+  // Event-driven interactive rect sync (zero idle polling / zero layout reflows when widgets are stationary!)
   useEffect(() => {
     syncInteractiveRects();
     const raf = requestAnimationFrame(syncInteractiveRects);
-    const id = setInterval(syncInteractiveRects, 400);
+    const settleTimer = setTimeout(syncInteractiveRects, 180);
+
+    const ro = new ResizeObserver(() => {
+      syncInteractiveRects();
+    });
+    const els = document.querySelectorAll<HTMLElement>('[data-interactive-surface="true"]');
+    els.forEach((el) => ro.observe(el));
+
     return () => {
       cancelAnimationFrame(raf);
-      clearInterval(id);
+      clearTimeout(settleTimer);
+      ro.disconnect();
     };
-  }, [syncInteractiveRects, config.widgets, config.positions, config.appearance.widgetScale, viewportTick]);
+  }, [
+    syncInteractiveRects,
+    config.widgets,
+    config.positions,
+    config.appearance.widgetScale,
+    desktopItemCount,
+    viewportTick,
+    updateStatus.state,
+    updateBannerDismissed,
+    toast,
+  ]);
 
   useEffect(() => {
     document.documentElement.style.setProperty(
@@ -321,25 +358,25 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
-  // 1-second clock + focus countdown + music progress ticker
+  // Calendar date updater (every 60s instead of 1s -> eliminates full-tree 1Hz re-renders!)
   useEffect(() => {
     const id = setInterval(() => {
-      setNow(new Date());
-
-      setTracks((prev) =>
-        prev.map((t, i) => {
-          if (i !== trackIdx || !t.isPlaying) return t;
-          const nextPos = t.positionSec + 1;
-          return { ...t, positionSec: nextPos >= t.durationSec ? 0 : nextPos };
-        })
+      const d = new Date();
+      setNow((prev) =>
+        prev.getDate() === d.getDate() &&
+        prev.getMonth() === d.getMonth() &&
+        prev.getFullYear() === d.getFullYear()
+          ? prev
+          : d
       );
+    }, 60_000);
+    return () => clearInterval(id);
+  }, []);
 
-      setRealMedia((prev) => {
-        if (!prev || !prev.isPlaying || prev.durationSec <= 0) return prev;
-        const nextPos = Math.min(prev.durationSec, prev.positionSec + 1);
-        return { ...prev, positionSec: nextPos };
-      });
-
+  // 1-second Focus Pomodoro ticker (runs ONLY while a focus session is actively running)
+  useEffect(() => {
+    if (!config.focus.running) return;
+    const id = setInterval(() => {
       setConfig((prev) => {
         if (!prev.focus.running) return prev;
         const nextRem = prev.focus.remainingSec - 1;
@@ -365,9 +402,24 @@ export const App: React.FC = () => {
       });
     }, 1000);
     return () => clearInterval(id);
-  }, [trackIdx, api, showToast]);
+  }, [config.focus.running, api, showToast]);
 
-  // System telemetry + real Windows SMTC media poller (chained so media:state always reads fresh bridge poll data!)
+  // Web-preview demo track progress ticker (disabled in Electron where real SMTC drives playback)
+  useEffect(() => {
+    if (api.isElectron) return;
+    const id = setInterval(() => {
+      setTracks((prev) =>
+        prev.map((t, i) => {
+          if (i !== trackIdx || !t.isPlaying) return t;
+          const nextPos = t.positionSec + 1;
+          return { ...t, positionSec: nextPos >= t.durationSec ? 0 : nextPos };
+        })
+      );
+    }, 1000);
+    return () => clearInterval(id);
+  }, [api.isElectron, trackIdx]);
+
+  // System telemetry + real Windows SMTC media poller (2s normal / 3.5s ecoMode for ultra-low CPU)
   useEffect(() => {
     let active = true;
     const poll = async () => {
@@ -381,7 +433,8 @@ export const App: React.FC = () => {
       }
     };
     poll();
-    const id = setInterval(poll, config.general.ecoMode ? 2200 : 1000);
+    const intervalMs = config.general.ecoMode ? 3500 : 2000;
+    const id = setInterval(poll, intervalMs);
     return () => {
       active = false;
       clearInterval(id);
@@ -502,11 +555,23 @@ export const App: React.FC = () => {
     ),
   };
 
-  // Collision guard: guarantee Music & Desktop NEVER overlap on the bottom row (at any scale, count, or saved layout)
+  // Bottom-row alignment & collision guard: keep Music & compact Desktop Dock identical in height, Y baseline, and cleanly spaced!
   if (config.widgets.music && config.widgets.desktop) {
+    const isDesktopCompact = (resolved.desktop.height || DEFAULT_SIZES.desktop.height!) <= 190;
+    const sameBottomBand = Math.abs(resolved.music.y - resolved.desktop.y) < 160;
+
+    if (isDesktopCompact && sameBottomBand) {
+      const unifiedH = resolved.music.height || DEFAULT_SIZES.music.height!;
+      resolved.music = { ...resolved.music, height: unifiedH };
+      resolved.desktop = {
+        ...resolved.desktop,
+        y: resolved.music.y,
+        height: unifiedH,
+      };
+    }
+
     const mScaledW = (resolved.music.width || DEFAULT_SIZES.music.width) * scaleFactor;
     const dScaledW = (resolved.desktop.width || DEFAULT_SIZES.desktop.width) * scaleFactor;
-    const sameBottomBand = Math.abs(resolved.music.y - resolved.desktop.y) < 130;
     const horizontalOverlap =
       resolved.music.x < resolved.desktop.x + dScaledW + BOTTOM_PAIR_GAP &&
       resolved.desktop.x < resolved.music.x + mScaledW + BOTTOM_PAIR_GAP;

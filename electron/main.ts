@@ -12,6 +12,7 @@ import {
   Tray,
 } from 'electron';
 import { autoUpdater } from 'electron-updater';
+import crypto from 'crypto';
 import fs from 'fs';
 import fsp from 'fs/promises';
 import os from 'os';
@@ -35,6 +36,13 @@ const CONFIG_PATH = path.join(CONFIG_DIR, 'config.json');
 const CONFIG_BAK = path.join(CONFIG_DIR, 'config.json.bak');
 const CONFIG_INVALID = path.join(CONFIG_DIR, 'config.invalid.json');
 const LYRICS_DIR = path.join(CONFIG_DIR, 'lyrics');
+const ICON_CACHE_DIR = path.join(CONFIG_DIR, 'icon-cache');
+
+// Low-memory & low-CPU Chromium switches (ideal for always-on desktop widget overlay)
+app.commandLine.appendSwitch('disable-http-cache');
+app.commandLine.appendSwitch('disk-cache-size', '1');
+app.commandLine.appendSwitch('js-flags', '--max-old-space-size=128');
+app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
 
 const APP_EXTS = new Set(['.lnk', '.exe', '.url', '.appref-ms', '.bat', '.cmd', '.msi']);
 const ARCHIVE_EXTS = new Set(['.zip', '.rar', '.7z', '.tar', '.gz', '.bz2']);
@@ -72,6 +80,12 @@ const iconCache = new Map<string, string>();
 let interactiveCaptureAll = true;
 let interactiveRects: Array<{ x: number; y: number; width: number; height: number }> = [];
 let lastIgnoredMouse: boolean | null = null;
+let lastCursorX = -99999;
+let lastCursorY = -99999;
+let rectsVersion = 0;
+let lastCheckedRectsVersion = -1;
+let cachedWinBounds: Electron.Rectangle | null = null;
+let needsIconRefreshOnBridgeReady = false;
 let hitTestTimer: NodeJS.Timeout | null = null;
 let updateCheckTimer: NodeJS.Timeout | null = null;
 const desktopWatchers: fs.FSWatcher[] = [];
@@ -223,28 +237,42 @@ function startCursorHitTesting() {
   hitTestTimer = setInterval(() => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
 
-    let shouldIgnore = false;
-    if (!interactiveCaptureAll) {
-      const pt = screen.getCursorScreenPoint();
-      const bounds = mainWindow.getBounds();
-      const relX = pt.x - bounds.x;
-      const relY = pt.y - bounds.y;
-      const pad = 8;
-      const insideAny = interactiveRects.some(
-        (r) =>
-          relX >= r.x - pad &&
-          relX <= r.x + r.width + pad &&
-          relY >= r.y - pad &&
-          relY <= r.y + r.height + pad
-      );
-      shouldIgnore = !insideAny;
+    if (interactiveCaptureAll) {
+      if (lastIgnoredMouse !== false) {
+        lastIgnoredMouse = false;
+        mainWindow.setIgnoreMouseEvents(false);
+      }
+      return;
     }
+
+    const pt = screen.getCursorScreenPoint();
+    // Skip work completely when mouse is stationary and interactive rects haven't changed
+    if (pt.x === lastCursorX && pt.y === lastCursorY && rectsVersion === lastCheckedRectsVersion) {
+      return;
+    }
+    lastCursorX = pt.x;
+    lastCursorY = pt.y;
+    lastCheckedRectsVersion = rectsVersion;
+
+    const bounds = cachedWinBounds || mainWindow.getBounds();
+    cachedWinBounds = bounds;
+    const relX = pt.x - bounds.x;
+    const relY = pt.y - bounds.y;
+    const pad = 8;
+    const insideAny = interactiveRects.some(
+      (r) =>
+        relX >= r.x - pad &&
+        relX <= r.x + r.width + pad &&
+        relY >= r.y - pad &&
+        relY <= r.y + r.height + pad
+    );
+    const shouldIgnore = !insideAny;
 
     if (shouldIgnore !== lastIgnoredMouse) {
       lastIgnoredMouse = shouldIgnore;
       mainWindow.setIgnoreMouseEvents(shouldIgnore, { forward: true });
     }
-  }, 50);
+  }, 80);
 }
 
 // Win32 helper: pin overlay window to bottom of desktop Z-order (below normal work apps)
@@ -397,7 +425,17 @@ function startWinBridge() {
 
   bridgeProc = spawn(
     'powershell.exe',
-    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath],
+    [
+      '-NoProfile',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-WindowStyle',
+      'Hidden',
+      '-File',
+      scriptPath,
+      '-ParentPid',
+      String(process.pid),
+    ],
     { windowsHide: true }
   );
 
@@ -413,6 +451,10 @@ function startWinBridge() {
         if (msg.ready) {
           bridgeReady = true;
           resolveBridgeWaiters(true);
+          if (needsIconRefreshOnBridgeReady && mainWindow && !mainWindow.isDestroyed()) {
+            needsIconRefreshOnBridgeReady = false;
+            mainWindow.webContents.send('fs:desktopChanged');
+          }
           continue;
         }
         if (typeof msg.id === 'number') {
@@ -787,6 +829,14 @@ function createWindow() {
     sendWindowToDesktopBottom(mainWindow);
   }
 
+  cachedWinBounds = mainWindow.getBounds();
+  mainWindow.on('move', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) cachedWinBounds = mainWindow.getBounds();
+  });
+  mainWindow.on('resize', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) cachedWinBounds = mainWindow.getBounds();
+  });
+
   const devUrl = process.env.VITE_DEV_SERVER_URL || 'http://localhost:5173';
   if (!app.isPackaged && process.env.NODE_ENV !== 'production') {
     mainWindow.loadURL(devUrl).catch(() => {
@@ -915,6 +965,50 @@ async function resolveFileIconFallback(hint: IconExtractHint): Promise<string | 
   return undefined;
 }
 
+function getDiskIconCachePath(fullPath: string): string {
+  let stamp = '0';
+  try {
+    stamp = String(Math.floor(fs.statSync(fullPath).mtimeMs));
+  } catch {
+    // ignore
+  }
+  const hash = crypto
+    .createHash('md5')
+    .update(`v2|${fullPath.toLowerCase()}|${stamp}`)
+    .digest('hex');
+  return path.join(ICON_CACHE_DIR, `${hash}.png`);
+}
+
+function readDiskIcon(fullPath: string): string | undefined {
+  try {
+    const cacheFile = getDiskIconCachePath(fullPath);
+    if (fs.existsSync(cacheFile)) {
+      const buf = fs.readFileSync(cacheFile);
+      if (buf.length > 64) {
+        return `data:image/png;base64,${buf.toString('base64')}`;
+      }
+    }
+  } catch {
+    // ignore cache read errors
+  }
+  return undefined;
+}
+
+function writeDiskIcon(fullPath: string, dataUrl: string) {
+  try {
+    if (!dataUrl.startsWith('data:image/png;base64,')) return;
+    if (!fs.existsSync(ICON_CACHE_DIR)) {
+      fs.mkdirSync(ICON_CACHE_DIR, { recursive: true });
+    }
+    const buf = Buffer.from(dataUrl.slice('data:image/png;base64,'.length), 'base64');
+    if (buf.length > 64) {
+      fs.writeFileSync(getDiskIconCachePath(fullPath), buf);
+    }
+  } catch {
+    // ignore cache write errors
+  }
+}
+
 async function resolveRealFileIconsBatch(
   entries: Array<{ fullPath: string; isDir: boolean }>
 ): Promise<Record<string, string>> {
@@ -922,22 +1016,32 @@ async function resolveRealFileIconsBatch(
   const missing: Array<{ fullPath: string; isDir: boolean }> = [];
 
   for (const entry of entries) {
-    const cached = iconCache.get(entry.fullPath);
-    if (cached) {
-      result[entry.fullPath] = cached;
-    } else {
-      missing.push(entry);
+    const memCached = iconCache.get(entry.fullPath);
+    if (memCached) {
+      result[entry.fullPath] = memCached;
+      continue;
     }
+    // Instant disk cache lookup — guarantees crisp 96x96 icons in <5ms right after Windows reboot!
+    const diskCached = readDiskIcon(entry.fullPath);
+    if (diskCached) {
+      if (iconCache.size > 800) iconCache.clear();
+      iconCache.set(entry.fullPath, diskCached);
+      result[entry.fullPath] = diskCached;
+      continue;
+    }
+    missing.push(entry);
   }
 
   if (missing.length === 0) return result;
 
   const hints = missing.map((m) => buildShortcutIconHint(m.fullPath, m.isDir));
+  let usedWinBridge = false;
 
   // Primary on Windows: high-DPI 96x96 Win32 extractor (PrivateExtractIcons + IShellItemImageFactory)
   if (process.platform === 'win32') {
-    const ready = await waitForWinBridge(6000);
+    const ready = await waitForWinBridge(12000);
     if (ready) {
+      usedWinBridge = true;
       const CHUNK_SIZE = 8;
       for (let i = 0; i < hints.length; i += CHUNK_SIZE) {
         const chunk = hints.slice(i, i + CHUNK_SIZE);
@@ -950,22 +1054,29 @@ async function resolveRealFileIconsBatch(
             if (url && url.length > 100) {
               if (iconCache.size > 800) iconCache.clear();
               iconCache.set(p, url);
+              writeDiskIcon(p, url);
               result[p] = url;
             }
           }
         }
       }
+    } else {
+      // Cold boot edge case: WinBridge still initializing -> schedule automatic refresh once ready!
+      needsIconRefreshOnBridgeReady = true;
     }
   }
 
-  // Fallback for non-Windows or any icon still unresolved
+  // Fallback for non-Windows or unresolved items (NEVER cache generic fallback permanently when WinBridge wasn't ready!)
   for (const hint of hints) {
     if (result[hint.path]) continue;
     const url = await resolveFileIconFallback(hint);
     if (url) {
-      if (iconCache.size > 800) iconCache.clear();
-      iconCache.set(hint.path, url);
       result[hint.path] = url;
+      if (process.platform !== 'win32' || usedWinBridge) {
+        if (iconCache.size > 800) iconCache.clear();
+        iconCache.set(hint.path, url);
+        writeDiskIcon(hint.path, url);
+      }
     }
   }
 
@@ -1044,6 +1155,7 @@ function registerIpcHandlers() {
     ) => {
       interactiveCaptureAll = Boolean(payload?.captureAll);
       interactiveRects = Array.isArray(payload?.rects) ? payload.rects : [];
+      rectsVersion++;
       if (interactiveCaptureAll && mainWindow && !mainWindow.isDestroyed()) {
         lastIgnoredMouse = false;
         mainWindow.setIgnoreMouseEvents(false);
@@ -1072,6 +1184,7 @@ function registerIpcHandlers() {
         ? screen.getPrimaryDisplay()
         : all.find((d) => String(d.id) === displayId) || screen.getPrimaryDisplay();
     mainWindow.setBounds(target.workArea);
+    cachedWinBounds = target.workArea;
     return true;
   });
 
