@@ -1,6 +1,6 @@
 {
   "name": "glasswidgets-aura",
-  "version": "2.0.4",
+  "version": "2.0.5",
   "description": "GlassWidgets Aura — Liquid Glass Desktop Widgets, Smart Desktop Explorer & 7-Scene WebGL Living Music",
   "author": "GlassWidgets Aura",
   "main": "dist-electron/main.cjs",

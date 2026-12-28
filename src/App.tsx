@@ -370,11 +370,12 @@ export const App: React.FC = () => {
   ]);
 
   useEffect(() => {
+    document.documentElement.setAttribute('data-glass-theme', config.appearance.glassTheme);
     document.documentElement.style.setProperty(
       '--glass-blur',
       `${config.appearance.blurIntensity}px`
     );
-  }, [config.appearance.blurIntensity]);
+  }, [config.appearance.glassTheme, config.appearance.blurIntensity]);
 
   useEffect(() => {
     const onResize = () => setViewportTick((v) => v + 1);

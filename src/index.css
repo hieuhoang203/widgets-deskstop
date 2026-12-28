@@ -111,9 +111,9 @@
 }
 
 .liquid-glass {
-  background: var(--glass-bg);
-  border: 1px solid var(--glass-border);
-  box-shadow: var(--glass-shadow);
+  background: var(--glass-bg, rgba(34, 35, 54, 0.84));
+  border: 1px solid var(--glass-border, rgba(255, 255, 255, 0.12));
+  box-shadow: var(--glass-shadow, 0 20px 48px rgba(10, 11, 24, 0.38));
   backdrop-filter: blur(var(--glass-blur, 22px)) saturate(155%);
   -webkit-backdrop-filter: blur(var(--glass-blur, 22px)) saturate(155%);
   transition: box-shadow 260ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -122,9 +122,9 @@
 }
 
 .liquid-glass-strong {
-  background: var(--glass-bg-strong);
-  border: 1px solid var(--glass-border);
-  box-shadow: var(--glass-shadow);
+  background: var(--glass-bg-strong, rgba(28, 29, 46, 0.94));
+  border: 1px solid var(--glass-border, rgba(255, 255, 255, 0.14));
+  box-shadow: var(--glass-shadow, 0 20px 48px rgba(10, 11, 24, 0.48));
   backdrop-filter: blur(28px) saturate(170%);
   -webkit-backdrop-filter: blur(28px) saturate(170%);
 }
