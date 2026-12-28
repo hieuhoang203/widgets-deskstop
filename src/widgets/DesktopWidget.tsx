@@ -138,11 +138,6 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = React.memo(({
   const [itemMenu, setItemMenu] = useState<{ item: DesktopItem; x: number; y: number } | null>(
     null
   );
-  const [hoveredDockItem, setHoveredDockItem] = useState<{
-    label: string;
-    x: number;
-    y: number;
-  } | null>(null);
 
   // Rubber-band selection
   const [marquee, setMarquee] = useState<{
@@ -1644,7 +1639,6 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = React.memo(({
             setItemMenu(null);
             setMoreMenuOpen(false);
           }}
-          onScroll={() => setHoveredDockItem(null)}
           onDragOver={(e) => {
             e.preventDefault();
             e.dataTransfer.dropEffect = 'copy';
@@ -1694,7 +1688,7 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = React.memo(({
             <div
               className={
                 compactDock
-                  ? 'flex h-full w-max min-w-full items-center justify-evenly gap-3 px-4'
+                  ? 'flex h-full w-max min-w-full items-center justify-evenly gap-3 px-6'
                   : 'grid gap-2.5'
               }
               style={
@@ -1715,44 +1709,25 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = React.memo(({
                     key={item.id}
                     data-item-card="true"
                     data-item-id={item.id}
-                    onMouseEnter={(e) => {
-                      if (!compactDock || renamingId === item.id) return;
-                      const rect = e.currentTarget.getBoundingClientRect();
-                      setHoveredDockItem({
-                        label,
-                        x: rect.left + rect.width / 2,
-                        y: rect.top,
-                      });
-                    }}
-                    onMouseLeave={() => {
-                      if (compactDock) setHoveredDockItem(null);
-                    }}
-                    onClick={(e) => {
-                      setHoveredDockItem(null);
-                      handleItemClick(item, idx, e);
-                    }}
-                    onDoubleClick={() => {
-                      setHoveredDockItem(null);
-                      openItem(item);
-                    }}
+                    onClick={(e) => handleItemClick(item, idx, e)}
+                    onDoubleClick={() => openItem(item)}
                     onContextMenu={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
-                      setHoveredDockItem(null);
                       if (!selectedIds.has(item.id)) {
                         setSelectedIds(new Set([item.id]));
                         setLastSelectedIdx(idx);
                       }
                       setItemMenu({ item, x: e.clientX, y: e.clientY });
                     }}
-                    className={`group relative flex cursor-pointer flex-col items-center justify-center rounded-2xl text-center transition-all duration-200 ease-out hover:z-10 ${
+                    className={`group relative flex cursor-pointer flex-col items-center justify-center rounded-2xl text-center transition-all duration-200 ease-out hover:z-20 ${
                       compactDock
-                        ? 'h-[68px] w-[68px] shrink-0 p-2 hover:scale-[1.12]'
+                        ? 'h-[86px] w-[72px] shrink-0 px-2'
                         : 'gap-1.5 px-2 py-2 hover:scale-[1.07]'
                     } ${
                       !compactDock && selected
                         ? 'bg-white/20 ring-1 ring-white/45'
-                        : 'hover:bg-white/12'
+                        : 'hover:bg-white/10'
                     }`}
                   >
                     {/* Hover top-right X button to quickly remove/hide item from widget */}
@@ -1762,18 +1737,21 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = React.memo(({
                         data-no-drag="true"
                         onClick={(e) => {
                           e.stopPropagation();
-                          setHoveredDockItem(null);
                           removeItemFromWidget(item);
                         }}
                         onDoubleClick={(e) => e.stopPropagation()}
                         title={`Gỡ "${item.displayName}" khỏi widget`}
-                        className="absolute top-0.5 right-0.5 z-20 flex h-4 w-4 items-center justify-center rounded-full bg-slate-900/85 text-white/80 opacity-0 ring-1 ring-white/20 transition-all duration-150 group-hover:opacity-100 hover:scale-110 hover:bg-rose-500 hover:text-white"
+                        className="absolute top-1 right-1 z-20 flex h-4 w-4 items-center justify-center rounded-full bg-slate-900/85 text-white/80 opacity-0 ring-1 ring-white/20 transition-all duration-150 group-hover:opacity-100 hover:scale-110 hover:bg-rose-500 hover:text-white"
                       >
                         <X className="h-2.5 w-2.5 stroke-[2.75]" />
                       </button>
                     )}
 
-                    <div className="transition-transform duration-200">
+                    <div
+                      className={`transition-transform duration-200 ease-out ${
+                        compactDock ? 'group-hover:-translate-y-2 group-hover:scale-[1.08]' : ''
+                      }`}
+                    >
                       <FileIcon item={item} size={compactDock ? 'lg' : 'md'} />
                     </div>
                     {renamingId === item.id ? (
@@ -1788,11 +1766,15 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = React.memo(({
                         }}
                         className="mt-1 w-full rounded bg-black/60 px-1 py-0.5 text-center text-[11px] text-white outline-none ring-1 ring-emerald-300"
                       />
-                    ) : !compactDock ? (
+                    ) : compactDock ? (
+                      <span className="pointer-events-none absolute bottom-1 left-1/2 -translate-x-1/2 whitespace-nowrap text-[11px] font-medium leading-tight text-white/95 opacity-0 drop-shadow-[0_1px_2px_rgba(0,0,0,0.75)] transition-opacity duration-150 group-hover:opacity-100">
+                        {label}
+                      </span>
+                    ) : (
                       <span className="line-clamp-2 w-full break-words text-[11px] font-medium leading-tight text-white/85">
                         {label}
                       </span>
-                    ) : null}
+                    )}
                   </div>
                 );
               })}
@@ -2283,27 +2265,6 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = React.memo(({
                 </button>
               </div>
             </div>
-          </div>,
-          document.body
-        )}
-
-      {/* Floating Hover Tooltip showing full app name above dock icon (portaled to body) */}
-      {compactDock &&
-        hoveredDockItem &&
-        !moreMenuOpen &&
-        !optionsOpen &&
-        !itemMenu &&
-        !manageAppsOpen &&
-        createPortal(
-          <div
-            style={{
-              left: Math.max(80, Math.min(window.innerWidth - 80, hoveredDockItem.x)),
-              top: Math.max(12, hoveredDockItem.y - 12),
-              transform: 'translate(-50%, -100%)',
-            }}
-            className="liquid-glass-strong pointer-events-none fixed z-[97] max-w-[260px] truncate rounded-full px-3.5 py-1.5 text-[12px] font-semibold text-white shadow-xl"
-          >
-            {hoveredDockItem.label}
           </div>,
           document.body
         )}
