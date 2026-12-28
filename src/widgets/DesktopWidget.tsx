@@ -1722,7 +1722,7 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = React.memo(({
                     }}
                     className={`group relative flex cursor-pointer flex-col items-center justify-center rounded-2xl text-center transition-all duration-200 ease-out hover:z-20 ${
                       compactDock
-                        ? 'h-[86px] w-[72px] shrink-0 px-2'
+                        ? 'h-[74px] w-[74px] shrink-0 p-2'
                         : 'gap-1.5 px-2 py-2 hover:scale-[1.07]'
                     } ${
                       !compactDock && selected
@@ -1749,7 +1749,7 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = React.memo(({
 
                     <div
                       className={`transition-transform duration-200 ease-out ${
-                        compactDock ? 'group-hover:-translate-y-2 group-hover:scale-[1.08]' : ''
+                        compactDock ? 'group-hover:scale-[1.12]' : ''
                       }`}
                     >
                       <FileIcon item={item} size={compactDock ? 'lg' : 'md'} />
@@ -1766,15 +1766,11 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = React.memo(({
                         }}
                         className="mt-1 w-full rounded bg-black/60 px-1 py-0.5 text-center text-[11px] text-white outline-none ring-1 ring-emerald-300"
                       />
-                    ) : compactDock ? (
-                      <span className="pointer-events-none absolute bottom-1 left-1/2 -translate-x-1/2 whitespace-nowrap text-[11px] font-medium leading-tight text-white/95 opacity-0 drop-shadow-[0_1px_2px_rgba(0,0,0,0.75)] transition-opacity duration-150 group-hover:opacity-100">
-                        {label}
-                      </span>
-                    ) : (
+                    ) : !compactDock ? (
                       <span className="line-clamp-2 w-full break-words text-[11px] font-medium leading-tight text-white/85">
                         {label}
                       </span>
-                    )}
+                    ) : null}
                   </div>
                 );
               })}
