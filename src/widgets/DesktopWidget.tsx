@@ -84,6 +84,8 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = React.memo(({
   const containerRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const pathInputRef = useRef<HTMLInputElement>(null);
+  const moreBtnRef = useRef<HTMLButtonElement>(null);
+  const titleBtnRef = useRef<HTMLButtonElement>(null);
   const wheelAnimRef = useRef<{ rafId: number; target: number | null }>({ rafId: 0, target: null });
 
   const [specialPaths, setSpecialPaths] = useState({
@@ -1105,8 +1107,12 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = React.memo(({
             </form>
           ) : (
             <button
+              ref={titleBtnRef}
               type="button"
-              onClick={() => setOptionsOpen((v) => !v)}
+              onClick={() => {
+                setMoreMenuOpen(false);
+                setOptionsOpen((v) => !v);
+              }}
               className="flex items-center gap-1.5 rounded-lg px-2 py-1 text-[14px] font-semibold text-white transition-transform duration-150 hover:scale-[1.03] hover:bg-white/10"
               title="Nhấp hoặc nhấn F4 để mở tùy chọn Desktop"
             >
@@ -1159,85 +1165,122 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = React.memo(({
             <Search className="h-4 w-4" />
           </button>
 
-          {/* More (...) Quick Menu — opens UPWARD when docked at bottom so Taskbar never clips it */}
+          {/* More (...) Quick Menu — Portaled to body with full mouse capture so clicking always works */}
           <div className="relative">
             <button
+              ref={moreBtnRef}
               type="button"
-              onClick={() => setMoreMenuOpen((v) => !v)}
+              onClick={() => {
+                setOptionsOpen(false);
+                setMoreMenuOpen((v) => !v);
+              }}
               className="flex h-7 w-7 items-center justify-center rounded-lg text-white/75 transition-transform duration-150 hover:scale-110 hover:bg-white/12 hover:text-white"
               title="Thêm tùy chọn (Chọn app, Chỉnh bố cục, Cài đặt)"
             >
               <MoreHorizontal className="h-4 w-4" />
             </button>
 
-            {moreMenuOpen && (
-              <div
-                data-interactive-surface="true"
-                className={`liquid-glass-strong absolute right-0 z-50 w-52 rounded-2xl p-1.5 text-[12px] shadow-2xl ${
-                  compactDock ? 'bottom-9' : 'top-9'
-                }`}
-              >
-                <button
-                  onClick={() => {
-                    setManageAppsOpen(true);
-                    setMoreMenuOpen(false);
-                  }}
-                  className="flex w-full items-center gap-2 rounded-xl px-3 py-1.5 text-left font-medium hover:bg-white/15"
-                >
-                  <Eye className="h-3.5 w-3.5" style={{ color: 'var(--glass-accent)' }} />
-                  Chọn app hiển thị
-                </button>
-                <button
-                  onClick={() => {
-                    onToggleEditMode();
-                    setMoreMenuOpen(false);
-                  }}
-                  className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left hover:bg-white/15"
-                >
-                  <span className="flex items-center gap-2">
-                    <LayoutDashboard className="h-3.5 w-3.5 text-sky-300" /> Chỉnh bố cục
-                  </span>
-                  <span className="text-[10px] text-white/45">Ctrl+E</span>
-                </button>
-                <button
-                  onClick={() => {
-                    onOpenSettings();
-                    setMoreMenuOpen(false);
-                  }}
-                  className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left hover:bg-white/15"
-                >
-                  <span className="flex items-center gap-2">
-                    <Settings className="h-3.5 w-3.5 text-white/75" /> Cài đặt
-                  </span>
-                  <span className="text-[10px] text-white/45">Ctrl+,</span>
-                </button>
-                <div className="my-1 h-px bg-white/10" />
-                <button
-                  onClick={() => {
-                    onOpenShortcuts();
-                    setMoreMenuOpen(false);
-                  }}
-                  className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left hover:bg-white/15"
-                >
-                  <span className="flex items-center gap-2">
-                    <Keyboard className="h-3.5 w-3.5 text-white/70" /> Phím tắt
-                  </span>
-                  <span className="text-[10px] text-white/45">F1</span>
-                </button>
-                <button
-                  onClick={() => {
-                    onOpenQueue();
-                    setMoreMenuOpen(false);
-                  }}
-                  className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left hover:bg-white/15"
-                >
-                  <span className="flex items-center gap-2">
-                    <RefreshCw className="h-3.5 w-3.5 text-white/70" /> Hàng đợi tệp
-                  </span>
-                  <span className="text-[10px] text-white/45">F8</span>
-                </button>
-              </div>
-            )}
+            {moreMenuOpen &&
+              (() => {
+                const btnRect = moreBtnRef.current?.getBoundingClientRect();
+                const menuW = 216;
+                const menuH = 220;
+                const left = btnRect
+                  ? Math.max(12, Math.min(window.innerWidth - menuW - 12, btnRect.right - menuW))
+                  : Math.max(12, window.innerWidth - menuW - 24);
+                const openUpward = compactDock || (btnRect ? btnRect.bottom + menuH > window.innerHeight - 16 : true);
+                const top = btnRect
+                  ? openUpward
+                    ? Math.max(12, btnRect.top - menuH - 8)
+                    : Math.min(window.innerHeight - menuH - 12, btnRect.bottom + 8)
+                  : Math.max(12, window.innerHeight - menuH - 170);
+
+                return createPortal(
+                  <div
+                    data-no-drag="true"
+                    data-interactive-surface="true"
+                    data-capture-all="true"
+                    onClick={() => setMoreMenuOpen(false)}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      setMoreMenuOpen(false);
+                    }}
+                    className="fixed inset-0 z-[95]"
+                  >
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      style={{ left, top, width: menuW }}
+                      className="liquid-glass-strong fixed rounded-2xl p-1.5 text-[12px] text-white shadow-2xl"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setManageAppsOpen(true);
+                          setMoreMenuOpen(false);
+                        }}
+                        className="flex w-full items-center gap-2 rounded-xl px-3 py-1.5 text-left font-medium hover:bg-white/15"
+                      >
+                        <Eye className="h-3.5 w-3.5" style={{ color: 'var(--glass-accent)' }} />
+                        Chọn app hiển thị
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onToggleEditMode();
+                          setMoreMenuOpen(false);
+                        }}
+                        className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left hover:bg-white/15"
+                      >
+                        <span className="flex items-center gap-2">
+                          <LayoutDashboard className="h-3.5 w-3.5 text-sky-300" /> Chỉnh bố cục
+                        </span>
+                        <span className="text-[10px] text-white/45">Ctrl+E</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onOpenSettings();
+                          setMoreMenuOpen(false);
+                        }}
+                        className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left hover:bg-white/15"
+                      >
+                        <span className="flex items-center gap-2">
+                          <Settings className="h-3.5 w-3.5 text-white/75" /> Cài đặt
+                        </span>
+                        <span className="text-[10px] text-white/45">Ctrl+,</span>
+                      </button>
+                      <div className="my-1 h-px bg-white/10" />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onOpenShortcuts();
+                          setMoreMenuOpen(false);
+                        }}
+                        className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left hover:bg-white/15"
+                      >
+                        <span className="flex items-center gap-2">
+                          <Keyboard className="h-3.5 w-3.5 text-white/70" /> Phím tắt
+                        </span>
+                        <span className="text-[10px] text-white/45">F1</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onOpenQueue();
+                          setMoreMenuOpen(false);
+                        }}
+                        className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left hover:bg-white/15"
+                      >
+                        <span className="flex items-center gap-2">
+                          <RefreshCw className="h-3.5 w-3.5 text-white/70" /> Hàng đợi tệp
+                        </span>
+                        <span className="text-[10px] text-white/45">F8</span>
+                      </button>
+                    </div>
+                  </div>,
+                  document.body
+                );
+              })()}
           </div>
         </div>
       </div>
@@ -1282,184 +1325,232 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = React.memo(({
         </div>
       )}
 
-      {/* F4 Options Popover — opens upward when docked at bottom */}
-      {optionsOpen && (
-        <div
-          data-no-drag="true"
-          data-interactive-surface="true"
-          className={`liquid-glass-strong absolute left-1/2 z-40 w-[340px] -translate-x-1/2 rounded-2xl p-3 text-[12px] text-white shadow-2xl ${
-            compactDock ? 'bottom-[calc(100%+8px)]' : 'top-12'
-          }`}
-        >
-          <div className="mb-2 flex items-center justify-between border-b border-white/10 pb-2">
-            <span className="font-bold text-emerald-200">Tùy chọn Desktop (F4)</span>
-            <button onClick={() => setOptionsOpen(false)} className="text-white/60 hover:text-white">
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
+      {/* F4 Options Popover — Portaled to body with full mouse capture so every button responds immediately */}
+      {optionsOpen &&
+        (() => {
+          const widgetRect = containerRef.current?.getBoundingClientRect();
+          const titleRect = titleBtnRef.current?.getBoundingClientRect();
+          const popW = 340;
+          const popH = 290;
+          const anchorX = widgetRect
+            ? widgetRect.left + widgetRect.width / 2 - popW / 2
+            : titleRect
+            ? titleRect.left
+            : (window.innerWidth - popW) / 2;
+          const left = Math.max(12, Math.min(window.innerWidth - popW - 12, Math.round(anchorX)));
+          const openUpward = compactDock || (widgetRect ? widgetRect.top > popH + 24 : true);
+          const top = widgetRect
+            ? openUpward
+              ? Math.max(12, Math.round(widgetRect.top - popH - 10))
+              : Math.min(window.innerHeight - popH - 12, Math.round(widgetRect.top + 48))
+            : Math.max(12, Math.round((window.innerHeight - popH) / 2));
 
-          <div className="grid grid-cols-2 gap-2">
-            {/* View Mode */}
-            <div className="col-span-2 flex items-center justify-between">
-              <span className="text-white/75">Chế độ xem</span>
-              <div className="flex gap-1">
-                {(
-                  [
-                    ['grid', LayoutGrid, 'Lưới'],
-                    ['list', List, 'Danh sách'],
-                    ['details', TableProperties, 'Chi tiết'],
-                  ] as const
-                ).map(([m, Icon, label]) => (
+          return createPortal(
+            <div
+              data-no-drag="true"
+              data-interactive-surface="true"
+              data-capture-all="true"
+              onClick={() => setOptionsOpen(false)}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setOptionsOpen(false);
+              }}
+              className="fixed inset-0 z-[95]"
+            >
+              <div
+                onClick={(e) => e.stopPropagation()}
+                style={{ left, top, width: popW }}
+                className="liquid-glass-strong fixed rounded-2xl p-3 text-[12px] text-white shadow-2xl"
+              >
+                <div className="mb-2 flex items-center justify-between border-b border-white/10 pb-2">
+                  <span className="font-bold text-emerald-200">Tùy chọn Desktop (F4)</span>
                   <button
-                    key={m}
-                    onClick={() =>
-                      onUpdateConfig((p) => ({ ...p, general: { ...p.general, desktopViewMode: m } }))
-                    }
-                    className={`flex items-center gap-1 rounded-lg px-2 py-1 ${
-                      config.general.desktopViewMode === m
-                        ? 'bg-white/25 font-semibold'
-                        : 'bg-white/8 hover:bg-white/15'
-                    }`}
+                    type="button"
+                    onClick={() => setOptionsOpen(false)}
+                    className="text-white/60 hover:text-white"
                   >
-                    <Icon className="h-3 w-3" /> {label}
+                    <X className="h-3.5 w-3.5" />
                   </button>
-                ))}
-              </div>
-            </div>
+                </div>
 
-            {/* Sort */}
-            <div className="col-span-2 flex items-center justify-between">
-              <span className="text-white/75">Sắp xếp</span>
-              <div className="flex gap-1">
-                {(
-                  [
-                    ['name', 'Tên'],
-                    ['date', 'Ngày'],
-                    ['size', 'Cỡ'],
-                    ['type', 'Loại'],
-                  ] as const
-                ).map(([s, label]) => (
+                <div className="grid grid-cols-2 gap-2">
+                  {/* View Mode */}
+                  <div className="col-span-2 flex items-center justify-between">
+                    <span className="text-white/75">Chế độ xem</span>
+                    <div className="flex gap-1">
+                      {(
+                        [
+                          ['grid', LayoutGrid, 'Lưới'],
+                          ['list', List, 'Danh sách'],
+                          ['details', TableProperties, 'Chi tiết'],
+                        ] as const
+                      ).map(([m, Icon, label]) => (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() =>
+                            onUpdateConfig((p) => ({
+                              ...p,
+                              general: { ...p.general, desktopViewMode: m },
+                            }))
+                          }
+                          className={`flex items-center gap-1 rounded-lg px-2 py-1 ${
+                            config.general.desktopViewMode === m
+                              ? 'bg-white/25 font-semibold'
+                              : 'bg-white/8 hover:bg-white/15'
+                          }`}
+                        >
+                          <Icon className="h-3 w-3" /> {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Sort */}
+                  <div className="col-span-2 flex items-center justify-between">
+                    <span className="text-white/75">Sắp xếp</span>
+                    <div className="flex gap-1">
+                      {(
+                        [
+                          ['name', 'Tên'],
+                          ['date', 'Ngày'],
+                          ['size', 'Cỡ'],
+                          ['type', 'Loại'],
+                        ] as const
+                      ).map(([s, label]) => (
+                        <button
+                          key={s}
+                          type="button"
+                          onClick={() =>
+                            onUpdateConfig((p) => ({
+                              ...p,
+                              general: {
+                                ...p.general,
+                                desktopSort: s,
+                                sortAsc: p.general.desktopSort === s ? !p.general.sortAsc : true,
+                              },
+                            }))
+                          }
+                          className={`rounded-lg px-2 py-1 ${
+                            config.general.desktopSort === s
+                              ? 'bg-white/25 font-semibold'
+                              : 'bg-white/8 hover:bg-white/15'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Toggles */}
                   <button
-                    key={s}
+                    type="button"
                     onClick={() =>
                       onUpdateConfig((p) => ({
                         ...p,
-                        general: {
-                          ...p.general,
-                          desktopSort: s,
-                          sortAsc: p.general.desktopSort === s ? !p.general.sortAsc : true,
-                        },
+                        appearance: { ...p.appearance, showExtensions: !p.appearance.showExtensions },
                       }))
                     }
-                    className={`rounded-lg px-2 py-1 ${
-                      config.general.desktopSort === s
-                        ? 'bg-white/25 font-semibold'
-                        : 'bg-white/8 hover:bg-white/15'
-                    }`}
+                    className="rounded-xl bg-white/8 px-2.5 py-1.5 text-left hover:bg-white/18"
                   >
-                    {label}
+                    Đuôi tệp: <b>{config.appearance.showExtensions ? 'Hiện' : 'Ẩn'}</b>
                   </button>
-                ))}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateConfig((p) => ({
+                        ...p,
+                        appearance: { ...p.appearance, showHidden: !p.appearance.showHidden },
+                      }))
+                    }
+                    className="rounded-xl bg-white/8 px-2.5 py-1.5 text-left hover:bg-white/18"
+                  >
+                    Tệp ẩn: <b>{config.appearance.showHidden ? 'Hiện' : 'Ẩn'}</b>
+                  </button>
+
+                  {/* Quick File Actions */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      api.createFolder(currentPath).then(() => loadDirectory(currentPath, false));
+                      setOptionsOpen(false);
+                    }}
+                    className="flex items-center gap-1.5 rounded-xl bg-white/10 px-2.5 py-1.5 hover:bg-white/20"
+                  >
+                    <FolderPlus className="h-3.5 w-3.5 text-amber-300" /> Thư mục mới
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      api.createTextFile(currentPath).then(() => loadDirectory(currentPath, false));
+                      setOptionsOpen(false);
+                    }}
+                    className="flex items-center gap-1.5 rounded-xl bg-white/10 px-2.5 py-1.5 hover:bg-white/20"
+                  >
+                    <FilePlus2 className="h-3.5 w-3.5 text-sky-300" /> Tệp .txt mới
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (selectedItems.length > 0) {
+                        api.zipItems(selectedItems.map((i) => i.path), currentPath).then((r) => {
+                          onToast(r.ok ? 'Đã nén tệp ZIP an toàn' : r.error || 'Lỗi nén ZIP');
+                          loadDirectory(currentPath, false);
+                        });
+                      } else {
+                        onToast('Hãy chọn ít nhất 1 mục để nén ZIP');
+                      }
+                      setOptionsOpen(false);
+                    }}
+                    className="flex items-center gap-1.5 rounded-xl bg-white/10 px-2.5 py-1.5 hover:bg-white/20"
+                  >
+                    <Archive className="h-3.5 w-3.5 text-violet-300" /> Nén ZIP
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const zip = selectedItems.find((i) => i.ext === '.zip');
+                      if (zip) {
+                        api.unzipToFolder(zip.path).then((r) => {
+                          onToast(r.ok ? 'Đã giải nén vào thư mục mới' : r.error || 'Lỗi giải nén');
+                          loadDirectory(currentPath, false);
+                        });
+                      } else {
+                        onToast('Chọn một tệp .zip để giải nén');
+                      }
+                      setOptionsOpen(false);
+                    }}
+                    className="flex items-center gap-1.5 rounded-xl bg-white/10 px-2.5 py-1.5 hover:bg-white/20"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5 text-emerald-300" /> Giải nén ZIP
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOptionsOpen(false);
+                      onOpenQueue();
+                    }}
+                    className="flex items-center gap-1.5 rounded-xl bg-white/10 px-2.5 py-1.5 hover:bg-white/20"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5 text-cyan-300" /> Hàng đợi (F8)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOptionsOpen(false);
+                      onOpenShortcuts();
+                    }}
+                    className="flex items-center gap-1.5 rounded-xl bg-white/10 px-2.5 py-1.5 hover:bg-white/20"
+                  >
+                    <Sparkles className="h-3.5 w-3.5 text-amber-200" /> Phím tắt (F1)
+                  </button>
+                </div>
               </div>
-            </div>
-
-            {/* Toggles */}
-            <button
-              onClick={() =>
-                onUpdateConfig((p) => ({
-                  ...p,
-                  appearance: { ...p.appearance, showExtensions: !p.appearance.showExtensions },
-                }))
-              }
-              className="rounded-xl bg-white/8 px-2.5 py-1.5 text-left hover:bg-white/18"
-            >
-              Đuôi tệp: <b>{config.appearance.showExtensions ? 'Hiện' : 'Ẩn'}</b>
-            </button>
-            <button
-              onClick={() =>
-                onUpdateConfig((p) => ({
-                  ...p,
-                  appearance: { ...p.appearance, showHidden: !p.appearance.showHidden },
-                }))
-              }
-              className="rounded-xl bg-white/8 px-2.5 py-1.5 text-left hover:bg-white/18"
-            >
-              Tệp ẩn: <b>{config.appearance.showHidden ? 'Hiện' : 'Ẩn'}</b>
-            </button>
-
-            {/* Quick File Actions */}
-            <button
-              onClick={() => {
-                api.createFolder(currentPath).then(() => loadDirectory(currentPath, false));
-                setOptionsOpen(false);
-              }}
-              className="flex items-center gap-1.5 rounded-xl bg-white/10 px-2.5 py-1.5 hover:bg-white/20"
-            >
-              <FolderPlus className="h-3.5 w-3.5 text-amber-300" /> Thư mục mới
-            </button>
-            <button
-              onClick={() => {
-                api.createTextFile(currentPath).then(() => loadDirectory(currentPath, false));
-                setOptionsOpen(false);
-              }}
-              className="flex items-center gap-1.5 rounded-xl bg-white/10 px-2.5 py-1.5 hover:bg-white/20"
-            >
-              <FilePlus2 className="h-3.5 w-3.5 text-sky-300" /> Tệp .txt mới
-            </button>
-            <button
-              onClick={() => {
-                if (selectedItems.length > 0) {
-                  api.zipItems(selectedItems.map((i) => i.path), currentPath).then((r) => {
-                    onToast(r.ok ? 'Đã nén tệp ZIP an toàn' : r.error || 'Lỗi nén ZIP');
-                    loadDirectory(currentPath, false);
-                  });
-                } else {
-                  onToast('Hãy chọn ít nhất 1 mục để nén ZIP');
-                }
-                setOptionsOpen(false);
-              }}
-              className="flex items-center gap-1.5 rounded-xl bg-white/10 px-2.5 py-1.5 hover:bg-white/20"
-            >
-              <Archive className="h-3.5 w-3.5 text-violet-300" /> Nén ZIP
-            </button>
-            <button
-              onClick={() => {
-                const zip = selectedItems.find((i) => i.ext === '.zip');
-                if (zip) {
-                  api.unzipToFolder(zip.path).then((r) => {
-                    onToast(r.ok ? 'Đã giải nén vào thư mục mới' : r.error || 'Lỗi giải nén');
-                    loadDirectory(currentPath, false);
-                  });
-                } else {
-                  onToast('Chọn một tệp .zip để giải nén');
-                }
-                setOptionsOpen(false);
-              }}
-              className="flex items-center gap-1.5 rounded-xl bg-white/10 px-2.5 py-1.5 hover:bg-white/20"
-            >
-              <FolderOpen className="h-3.5 w-3.5 text-emerald-300" /> Giải nén ZIP
-            </button>
-            <button
-              onClick={() => {
-                setOptionsOpen(false);
-                onOpenQueue();
-              }}
-              className="flex items-center gap-1.5 rounded-xl bg-white/10 px-2.5 py-1.5 hover:bg-white/20"
-            >
-              <RefreshCw className="h-3.5 w-3.5 text-cyan-300" /> Hàng đợi (F8)
-            </button>
-            <button
-              onClick={() => {
-                setOptionsOpen(false);
-                onOpenShortcuts();
-              }}
-              className="flex items-center gap-1.5 rounded-xl bg-white/10 px-2.5 py-1.5 hover:bg-white/20"
-            >
-              <Sparkles className="h-3.5 w-3.5 text-amber-200" /> Phím tắt (F1)
-            </button>
-          </div>
-        </div>
-      )}
+            </div>,
+            document.body
+          );
+        })()}
 
       {/* Body: Optional Sidebar + Main Content */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -1564,9 +1655,9 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = React.memo(({
             }
           }}
           className={`relative flex-1 ${
-            compactDock
+            compactDock && config.general.desktopViewMode === 'grid'
               ? 'dock-scroll overflow-x-auto overflow-y-hidden pt-1 pb-2'
-              : 'glass-scroll overflow-y-auto px-5 py-4'
+              : 'glass-scroll overflow-y-auto px-4 py-2'
           }`}
         >
           {/* Rubber-band rectangle */}
@@ -1778,6 +1869,7 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = React.memo(({
           <div
             data-no-drag="true"
             data-interactive-surface="true"
+            data-capture-all="true"
             className="fixed inset-0 z-[96] flex items-center justify-center bg-black/55 p-4 backdrop-blur-md"
             onClick={() => setBatchRenameOpen(false)}
           >
@@ -1840,6 +1932,7 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = React.memo(({
           <div
             data-no-drag="true"
             data-interactive-surface="true"
+            data-capture-all="true"
             onClick={() => setItemMenu(null)}
             onContextMenu={(e) => {
               e.preventDefault();
@@ -1989,6 +2082,7 @@ export const DesktopWidget: React.FC<DesktopWidgetProps> = React.memo(({
           <div
             data-no-drag="true"
             data-interactive-surface="true"
+            data-capture-all="true"
             className="fixed inset-0 z-[96] flex items-center justify-center bg-black/55 p-6 backdrop-blur-md"
             onClick={() => setManageAppsOpen(false)}
           >

@@ -304,7 +304,8 @@ export const App: React.FC = () => {
 
   const syncInteractiveRects = useCallback(() => {
     if (!api.isElectron) return;
-    if (captureAllMouse) {
+    const hasPortalOverlay = Boolean(document.querySelector('[data-capture-all="true"]'));
+    if (captureAllMouse || hasPortalOverlay) {
       api.updateInteractiveRects({ captureAll: true, rects: [] });
       return;
     }
@@ -316,22 +317,45 @@ export const App: React.FC = () => {
     api.updateInteractiveRects({ captureAll: false, rects });
   }, [api, captureAllMouse]);
 
-  // Event-driven interactive rect sync (zero idle polling / zero layout reflows when widgets are stationary!)
+  // Event-driven interactive rect sync: ResizeObserver + MutationObserver (instant detection for popovers/portals, zero idle polling)
   useEffect(() => {
+    let rafId = 0;
+    const scheduleSync = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        syncInteractiveRects();
+      });
+    };
+
     syncInteractiveRects();
-    const raf = requestAnimationFrame(syncInteractiveRects);
     const settleTimer = setTimeout(syncInteractiveRects, 180);
 
-    const ro = new ResizeObserver(() => {
-      syncInteractiveRects();
+    const ro = new ResizeObserver(scheduleSync);
+    const observeSurfaces = () => {
+      ro.disconnect();
+      document
+        .querySelectorAll<HTMLElement>('[data-interactive-surface="true"]')
+        .forEach((el) => ro.observe(el));
+    };
+    observeSurfaces();
+
+    const mo = new MutationObserver(() => {
+      observeSurfaces();
+      scheduleSync();
     });
-    const els = document.querySelectorAll<HTMLElement>('[data-interactive-surface="true"]');
-    els.forEach((el) => ro.observe(el));
+    mo.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['data-interactive-surface', 'data-capture-all'],
+    });
 
     return () => {
-      cancelAnimationFrame(raf);
+      if (rafId) cancelAnimationFrame(rafId);
       clearTimeout(settleTimer);
       ro.disconnect();
+      mo.disconnect();
     };
   }, [
     syncInteractiveRects,

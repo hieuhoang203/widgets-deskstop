@@ -42,6 +42,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
   return createPortal(
     <div
       data-interactive-surface="true"
+      data-capture-all="true"
       className="fixed inset-0 z-[96] flex items-center justify-center bg-black/55 p-6 backdrop-blur-md"
       onClick={onClose}
     >
